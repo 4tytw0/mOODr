@@ -817,6 +817,9 @@ def parse_args(argv=None):
     p.add_argument("--weights", choices=("dice", "model"), default="dice",
                    help="how an I Ching arc moves between sections: the coins, or a local model's odds")
     p.add_argument("--model", default="spark-4b", help="llama-swap model for --weights model")
+    p.add_argument("--chat-model", default=None,
+                   help="--arrange producer: llama-swap model for the plans that answer the page chat "
+                        "(a fast one that fits the GPU; llama-swap swaps it in); default: --model")
     p.add_argument("--api", default="http://127.0.0.1:8080", help="llama-swap's address")
     p.add_argument("--temperature", type=float, default=2.0,
                    help="flattens the model's odds before they're rolled (1 keeps them)")

@@ -244,15 +244,28 @@ def describe_control(name: str, c: dict) -> str | None:
     """What a m00Dr control accepts, for the system prompt; slots are listed live."""
     if name.startswith("slot"):
         return None
+    hint = CONTROL_HINTS.get(name, "")
     if "items" in c:
-        return f"{name}: one of {', '.join(map(str, c['items']))}"
+        return f"{name}: one of {', '.join(map(str, c['items']))}" + hint
     if "min" in c:
-        return f"{name}: a whole number {c['min']}..{c['max']}"
+        return f"{name}: a whole number {c['min']}..{c['max']}" + hint
     if isinstance(c.get("value"), bool):
-        return f"{name}: true/false" + (f" ({c['label']})" if c.get("label") else "")
+        return f"{name}: true/false" + (f" ({c['label']})" if c.get("label") else "") + hint
     if name == "bpm":
-        return "bpm: the tempo, 60..200"
+        return "bpm: the tempo, 60..200" + hint
     return None
+
+
+# What a control does, where its name doesn't say (the model never used bpm or stabs without these).
+CONTROL_HINTS = {
+    "bpm": ": m00Dr's clock, so every part, the breaks, the delays and the lanes follow it. Nothing "
+           "else moves it: when the human asks for a tempo, set bpm to it",
+    "stabs": ": chord stabs. true = the chords play as short punchy hits on the offbeat, 4 a bar "
+             "(house stabs), instead of held; false = held chords. Needs chords = true. This is how "
+             "to 'switch the chords to stabs'; chordSound is the instrument they're played on",
+    "chordSound": ": the chords' instrument",
+    "drumSource": ": the drum kit",
+}
 
 
 class Producer:
@@ -290,6 +303,7 @@ class Producer:
         self.chat_task: asyncio.Task | None = None
         self.conn: http.client.HTTPConnection | None = None   # the plan request in flight
         self.cancelled = False            # cancel() cut it: plan again at once, it's not a failure
+        self.plan_model = self.args.model # the model the last plan asked
         self.lanes: dict[str, dict] = {}  # automation, by lane key ("acid cutoff", "fader chords", ...)
         self.lane_task: asyncio.Task | None = None
         try:
@@ -516,9 +530,12 @@ under, shown with the mixer. A limiter protects the speakers."""
                 "request.")
 
     def ask(self) -> dict | None:
-        """Blocking: the model's plan, or None."""
+        """Blocking: the model's plan, or None. A plan that answers the human runs on
+        --chat-model (fast, fits the GPU) when one is set; the others on --model."""
         self.prompt = self._user()
-        body = {"model": self.args.model, "max_tokens": 1200, "temperature": 0.8,
+        answering = "NEW from the human" in self.prompt
+        self.plan_model = (getattr(self.args, "chat_model", None) or self.args.model) if answering else self.args.model
+        body = {"model": self.plan_model, "max_tokens": 1200, "temperature": 0.8,
                 "chat_template_kwargs": {"enable_thinking": False},
                 "response_format": {"type": "json_schema", "json_schema": {"name": "plan", "schema": PLAN_SCHEMA}},
                 "messages": [{"role": "system", "content": self.system}, {"role": "user", "content": self.prompt}]}
@@ -577,12 +594,13 @@ under, shown with the mixer. A limiter protects the speakers."""
         except OSError:
             pass
 
-    def _answer_chat(self, reply: str, results: list[str], upto: float) -> None:
+    def _answer_chat(self, reply: str, results: list[str], upto: float, took: float = 0) -> None:
         """The plan's answer to the human, with what its actions did, for server.py to post."""
         if upto <= 0:
             return
         did = "\n".join(f"· {r}" for r in results) if results else "· (no actions)"
-        text = (str(reply).strip() or "(no words, just moves)") + "\n\nWhat that plan did:\n" + did
+        text = (str(reply).strip() or "(no words, just moves)")
+        text += f"\n\nWhat that plan did ({self.plan_model}, {took:.0f} s):\n" + did
         self.replies = (self.replies + [{"to": upto, "time": time.time(), "text": text}])[-REPLIES_KEPT:]
         self._write_feed()
 
@@ -648,9 +666,10 @@ under, shown with the mixer. A limiter protects the speakers."""
         try:
             with urllib.request.urlopen(f"{base}/running", timeout=5) as r:
                 running = [m["model"] for m in json.load(r).get("running", [])]
-            if self.args.model in running and not self.args.dry_run:
+            mine = {self.args.model, getattr(self.args, "chat_model", None)} & set(running)
+            if mine and not self.args.dry_run:
                 urllib.request.urlopen(f"{base}/unload", timeout=30).read()
-                print(f"producer: m00Dr stopped, {self.args.model} unloaded", flush=True)
+                print(f"producer: m00Dr stopped, {', '.join(sorted(mine))} unloaded", flush=True)
         except (OSError, ValueError):
             pass
 
@@ -690,7 +709,7 @@ under, shown with the mixer. A limiter protects the speakers."""
             if plan:
                 self.notes = plan.get("notes", "")[:600]
                 bars = min(max(int(plan.get("next_bars", DEFAULT_BARS)), 1), 16)
-                print(f"producer ({took:.0f}s): {self.notes}", flush=True)
+                print(f"producer ({self.plan_model}, {took:.0f}s): {self.notes}", flush=True)
                 if upto:
                     print(f"producer: reply: {str(plan.get('reply', ''))[:300]}", flush=True)
                 lands, dice = self._dice(plan, bool(upto))
@@ -698,7 +717,7 @@ under, shown with the mixer. A limiter protects the speakers."""
                 if not lands:
                     self.history = (self.history + [f"your last plan didn't land: {dice}"])[-HISTORY:]
                     self._publish_notes(took, plan.get("notes", ""), [f"not applied: {dice}"])
-                    self._answer_chat(plan.get("reply", ""), [f"nothing: {dice}"], upto)
+                    self._answer_chat(plan.get("reply", ""), [f"nothing: {dice}"], upto, took)
                     await self._wait(bars * 240 / self.roller.bpm())
                     continue
                 results = [dice]
@@ -718,7 +737,7 @@ under, shown with the mixer. A limiter protects the speakers."""
                         print(f"producer:   ^ {result.rsplit(' (', 1)[1][:-1]}", flush=True)
                 self.history = (self.history + results)[-HISTORY:]
                 self._publish_notes(took, plan.get("notes", ""), results)
-                self._answer_chat(plan.get("reply", ""), results, upto)
+                self._answer_chat(plan.get("reply", ""), results, upto, took)
                 print(f"producer: next in {bars} bars", flush=True)
             if await self._wait(bars * 240 / self.roller.bpm()):
                 print("producer: the human said something: planning now", flush=True)
