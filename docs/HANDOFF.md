@@ -7,6 +7,8 @@
 (m00Dr playing, roller on). The 2026-10-31 section below is still right about the layout; its
 producer model (Qwen `music175`) has been replaced.
 
+**`rig` on both machines** (`b0c6a6d`): on the desktop, `rig up|status|down|log` runs locally (`~/.local/bin/rig` is a symlink to `edges/mac/rig`); on the Mac it works over ssh as before (its `~/.local/bin/rig` is a copy: re-copy after changes). `rig up` clicks Play, so don't run it on a rig that's already playing.
+
 **Producer models.** `systemd/m00drc-roller.service` (repo and `~/.config/systemd/user/` copies match):
 `--model ornith-35b-dsp10 --chat-model spark-4b`.
 - **Ornith 35B** (dsp control vector ×0.1) plans the set. It can't fit the GPU: the desktop's card is
