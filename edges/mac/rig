@@ -1,16 +1,31 @@
 #!/bin/sh
-# rig: start, stop and check the m00Dr rig on the desktop, from the Mac.
+# rig: start, stop and check the m00Dr rig, from the Mac or on the desktop itself.
 #
 #   rig up       start everything, press Play, open the page
 #   rig status   one line: all good, or what's down
-#   rig down     stop everything and unload the model
-#   rig log      follow the producer (Qwen): its notes, actions and results
+#   rig down     stop everything and unload the models
+#   rig log      follow the producer: its notes, actions, dice and chat replies
 #
-# Runs its work in bash on the desktop (its login shell is fish).
+# On the desktop (where m00dr.target is installed) it runs locally; elsewhere it runs
+# its work in bash on the desktop over ssh (the desktop's login shell is fish).
+# RIG_HOST=local forces local, RIG_HOST=<host> forces ssh.
 HOST=${RIG_HOST:-cacheos}
-PAGE=${RIG_PAGE:-http://192.168.1.17:8808}
+if [ "$HOST" = local ] || { [ -z "$RIG_HOST" ] && [ "$(uname)" = Linux ] \
+        && systemctl --user cat m00dr.target >/dev/null 2>&1; }; then
+    LOCAL=1
+    PAGE=${RIG_PAGE:-http://127.0.0.1:8808}
+else
+    LOCAL=
+    PAGE=${RIG_PAGE:-http://192.168.1.17:8808}
+fi
 
-remote() { ssh -o ConnectTimeout=5 "$HOST" bash -s; }
+remote() { if [ -n "$LOCAL" ]; then bash -s; else ssh -o ConnectTimeout=5 "$HOST" bash -s; fi; }
+
+open_page() {
+    if [ -z "$LOCAL" ]; then open "$PAGE"
+    elif [ -n "$DISPLAY$WAYLAND_DISPLAY" ]; then xdg-open "$PAGE" >/dev/null 2>&1 &
+    else echo "     page: $PAGE"; fi
+}
 
 # Every unit of the rig, from the target itself. The roller isn't one: the audio page
 # starts it while someone's listening, so it's reported on its own line.
@@ -18,7 +33,9 @@ UNITS='$(systemctl --user show m00dr.target -p Wants --value | tr " " "\n" | gre
 
 case "$1" in
 up)
-    ssh -o ConnectTimeout=5 -q "$HOST" true 2>/dev/null || { echo "rig: can't reach $HOST. Is the desktop on?"; exit 1; }
+    if [ -z "$LOCAL" ]; then
+        ssh -o ConnectTimeout=5 -q "$HOST" true 2>/dev/null || { echo "rig: can't reach $HOST. Is the desktop on?"; exit 1; }
+    fi
     remote <<'R' || exit 1
 if ! systemctl --user is-active -q graphical-session.target; then
     echo "rig: nobody is logged in on the desktop. Log in there first (m00Dr needs the desktop session)."; exit 1
@@ -29,7 +46,7 @@ for i in $(seq 30); do curl -s -o /dev/null 127.0.0.1:8808/rig && break; sleep 1
 curl -s -X POST -d '{"on": true}' http://127.0.0.1:8808/rig >/dev/null || { echo "rig: the audio page didn't come up"; exit 1; }
 R
     "$0" status
-    open "$PAGE"
+    open_page
     ;;
 down)
     remote <<'R'
@@ -43,12 +60,13 @@ status)
 down=""
 for u in $UNITS; do systemctl --user is-active -q "\$u" || down="\$down \${u%.service}"; done
 if [ -z "\$down" ]; then echo "rig: all good"; else echo "rig: not running:\$down"; fi
-if systemctl --user is-active -q m00drc-roller; then echo "     producer (Qwen): on"
-else echo "     producer (Qwen): waiting for a listener (open the page and press Listen)"; fi
+if systemctl --user is-active -q m00drc-roller; then echo "     producer: on"
+else echo "     producer: waiting for a listener (open the page and press Listen)"; fi
 R
     ;;
 log)
-    ssh -t "$HOST" "journalctl --user -u m00drc-roller -f | grep producer"
+    if [ -n "$LOCAL" ]; then journalctl --user -u m00drc-roller -f | grep --line-buffered producer
+    else ssh -t "$HOST" "journalctl --user -u m00drc-roller -f | grep --line-buffered producer"; fi
     ;;
 *)
     sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
