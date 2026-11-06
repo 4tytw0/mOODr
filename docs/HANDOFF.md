@@ -1,5 +1,75 @@
 # m00Dr rig on the desktop — handoff
 
+## Start here (2026-11-05): the producer acts on the chat
+
+**State.** The live checkout is on branch **`producer-dice-chat`** (3 commits on `main` `31fd66f`:
+`a5a21c2`, `5118109`, `58a0e49`). It is **not pushed or merged**. The rig was left **running**
+(m00Dr playing, roller on). The 2026-10-31 section below is still right about the layout; its
+producer model (Qwen `music175`) has been replaced.
+
+**Producer models.** `systemd/m00drc-roller.service` (repo and `~/.config/systemd/user/` copies match):
+`--model ornith-35b-dsp10 --chat-model spark-4b`.
+- **Ornith 35B** (dsp control vector ×0.1) plans the set. It can't fit the GPU: the desktop's card is
+  an RX 6650 XT with 8 GB VRAM, and Ornith Q4_K_M is ~20 GB, so `--n-cpu-moe 33` keeps most experts
+  in system RAM on 4 CPU threads. A plan takes 70–220 s (about 2 tok/s while busy).
+- **Spark 4B** answers the page chat: it fits the GPU, ~39 tok/s, 14 s a plan once loaded. The two
+  can't share 8 GB, so llama-swap swaps them: ~5–10 s to load Spark, ~35 s to bring Ornith back.
+- To run everything on Spark: change `--model` to `spark-4b` in the unit (faster, but no audio
+  control vector).
+
+**Why nothing happened earlier on 2026-11-05 (diagnosed).** About 30 min of chat requests, none of
+them carried out, and no breaks heard:
+1. The breaks fader was **0.0**, saved in the base mix by an earlier run and restored at start.
+2. Plans landed only on a d6 roll of 5+: 2 landed in ~50 min.
+3. The chat was talk only: a separate model call that couldn't act and promised moves that never
+   happened ("80→144 on a pitch curve", "a new 909 kit").
+4. Values could only be strings, so `"value": 0.8` came out as junk (`','`, `'}, {'`) and those
+   actions failed.
+5. Two plans timed out at 180 s.
+6. **OpenCode (`opencode.service`) wasn't stuck:** it has had no work. Requests reach it only
+   through the producer, and the producer filed none after #1–#3 (done 2026-11-01, `712008e`).
+
+**What changed (branch `producer-dice-chat`):**
+- **Dice:** each plan picks `roll` (one d6, needs 5+), `reroll` (up to 3 tries, ~70%) or `overrule`
+  (lands without a roll: free when answering the human, otherwise 6 an hour, then it falls back to
+  `reroll`), plus `dice_why`. Constants: `REROLLS`, `OVERRULES_PER_HOUR` in `brain/producer.py`.
+- **Chat leads to actions:** a new message wakes the producer within a second (`_watch_chat`). The plan's
+  `reply` is the answer, and the chat shows it followed by **"What that plan did (model, time):"**
+  with each action's real result. `surfaces/server.py` hands the message over (`chat_handoff`,
+  `{"queued": true}`) and posts the reply when the plan has run (`chat_await_reply`). It goes
+  through `m00drc-producer.json` (`chat_ack`, `replies`, `heartbeat`). If the producer isn't
+  running (no heartbeat), the old talk-only reply is the fallback.
+- **`/now <message>`** cancels the plan in progress: the request is cut, and llama-server frees
+  the slot (checked on `/upstream/<model>/slots`). The next plan starts at once. Measured: 30 s from
+  send to done with Spark. A plain message waits for the plan in progress (up to ~4 min on Ornith).
+- **Plan values may be numbers.** A failed action logs `as sent: {...}`, and fader errors say
+  whether the strip or the level was wrong. Plan timeout is 300 s, max_tokens 1200.
+- **Control hints** in the prompt (`CONTROL_HINTS`): `bpm` (nothing else moves the tempo),
+  `stabs` (= "switch the chords to stabs": offbeat hits, needs chords on), `chordSound`,
+  `drumSource`. The model had never used bpm or stabs.
+
+**Verified live:** a kit request switched to SunVox Boom and a new break (Ornith, free overrule).
+`/now` cancelled a plan 54 s in. "/now tempo to 84, chords to stabs" was done in 30 s by Spark, and
+m00Dr reported 84 BPM with stabs on (both put back to 80 and off). The chat log has four messages
+marked "(test from Claude)".
+
+**Mix:** breaks are at 0.70 and the saved base (`~/.local/state/m00drc/arrange-base.json`) has
+0.7. Because that was set through `/mixer/control`, the mixer treats it as a hand move: the
+producer can't take breaks above 0.70 until the fader is moved again.
+
+**Not yet heard by ear:** anything above. **Open / next:**
+1. Listen; try plain messages and `/now`.
+2. **The models say more than they do.** Spark's reply claimed "flipped to C# minor" with no
+   action for it, and added a no-op lane (fx fader 1 → 1). Ornith made up controls (`set baser`,
+   `set acidVerb`, `set acidShimmer`) instead of using the `acid` action. Ornith also used one of
+   its own overrules to switch the **bass off** after Tyler asked for "bass legato, always on". Whether
+   the bass is on now wasn't checked. Trust the "What that plan did" list, not the words.
+3. **Pinned instructions** (proposed, not built): standing rules from the chat ("bass legato,
+   always on", "sidechain at most every 8 bars") that the producer can't break, instead of
+   one-off messages it forgets.
+4. Push and merge `producer-dice-chat` into `main`.
+5. The 2026-10-31 open items below still stand.
+
 ## Start here (2026-10-31): one repo, all SunVox, a producer you can talk to
 
 **Everything below the next heading is history from before 2026-10-31**: paths like `~/code/m800Dr`,
