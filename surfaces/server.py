@@ -22,8 +22,11 @@ POST /record      -> {"on": true|false}: starts or stops recording the mix to RE
 GET /recordings/<file> -> downloads a recording
 GET /producer     -> the producer's (Qwen's) last notes as JSON, newest last (503 before any)
 GET /chat         -> the page chat with the producer: {"messages": [...], "chat": allowed}
-POST /chat        -> {"text": ...}: a message to the producer; answers {"reply": ...}. Its next plan
-                     reads it too. This machine, NetBird peers and the home network only.
+POST /chat        -> {"text": ...}: a message to the producer. While it's planning, the message
+                     starts a plan at once and this answers {"queued": true}; the plan's reply
+                     and what its actions did reach the chat when it has run (GET /chat).
+                     Otherwise a talk-only {"reply": ...}. This machine, NetBird peers and the
+                     home network only.
 GET /requests     -> the producer's requests for improvements: {"requests": [...], "may": allowed}
 POST /requests    -> {"id": n, "status": "approved"|"rejected"}: the human's answer to one. This
                      machine, NetBird peers and the home network only (as the chat). Claude builds
@@ -231,17 +234,71 @@ def audible_now(toggles: dict) -> str:
     return "; ".join(out)
 
 
-def chat_answer(text: str) -> str:
+CHAT_ACK_WAIT, CHAT_REPLY_WAIT = 5, 900   # s: for the producer to see a message, and to answer it with a plan
+
+
+def producer_live() -> dict | None:
+    """The producer's file if its chat watcher is running (a heartbeat in the last 30 s)."""
+    try:
+        producer = json.loads(PRODUCER.read_text())
+    except (OSError, ValueError):
+        return None
+    return producer if time.time() - producer.get("heartbeat", 0) < 30 else None
+
+
+def chat_handoff(text: str) -> bool:
+    """Adds the human's message for the producer's next plan, which it starts at once. True
+    if the producer acknowledged it; a thread then posts the plan's reply (with what its
+    actions did) to the chat. False: nobody's planning, answer with chat_answer instead."""
+    if not producer_live():
+        return False
+    sent = time.time()
+    with chat_lock:
+        chat_save(chat_messages() + [{"role": "user", "text": text, "time": sent}])
+    deadline = time.time() + CHAT_ACK_WAIT
+    while time.time() < deadline:
+        if (producer_live() or {}).get("chat_ack", 0) >= sent:
+            threading.Thread(target=chat_await_reply, args=(sent,), daemon=True).start()
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def chat_await_reply(sent: float) -> None:
+    """Posts the producer's reply to the message sent at `sent`, once its plan has run."""
+    deadline = time.time() + CHAT_REPLY_WAIT
+    while time.time() < deadline:
+        try:
+            replies = json.loads(PRODUCER.read_text()).get("replies", [])
+        except (OSError, ValueError):
+            replies = []
+        reply = next((r for r in replies if r.get("to", 0) >= sent), None)
+        if reply:
+            with chat_lock:
+                messages = chat_messages()
+                if not any(m.get("reply_to") == reply["to"] for m in messages):   # one reply can answer several messages
+                    chat_save(messages + [{"role": "assistant", "text": reply["text"], "time": time.time(),
+                                           "reply_to": reply["to"]}])
+            return
+        time.sleep(1)
+    with chat_lock:
+        chat_save(chat_messages() + [{"role": "assistant", "time": time.time(),
+                                      "text": "(no plan answered this within 15 minutes)"}])
+
+
+def chat_answer(text: str, saved: bool = False) -> str:
     """Adds the human's message, asks the producer's model with its notes and actions
-    as context, adds and returns its answer. Blocks while the model is busy (a plan in
-    progress queues ahead: up to a couple of minutes)."""
+    as context, adds and returns its answer: talk only, for when the producer isn't
+    planning (chat_handoff failed). Blocks while the model is busy."""
     try:
         producer = json.loads(PRODUCER.read_text())
     except (OSError, ValueError):
         raise RuntimeError("the producer hasn't made a plan yet")
     with chat_lock:
-        messages = chat_messages() + [{"role": "user", "text": text, "time": time.time()}]
-        chat_save(messages)
+        messages = chat_messages()
+        if not saved:
+            messages.append({"role": "user", "text": text, "time": time.time()})
+            chat_save(messages)
     now = time.time()
     plans = "\n\n".join(f"{(now - n['time']) / 60:.0f} min ago, you wrote: {n['notes']}\n"
                          + ("What your actions did: " + "; ".join(n.get("actions", [])) if n.get("actions") else "(no actions)")
@@ -433,7 +490,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(400, "say something")
             return
         try:
-            reply = chat_answer(text)
+            if chat_handoff(text):
+                self.send_body(json.dumps({"queued": True}).encode(), "application/json")
+                return
+            # Not acknowledged: if the message was saved by the handoff, don't add it twice.
+            saved = any(m.get("role") == "user" and m.get("text") == text and time.time() - m.get("time", 0) < 30
+                        for m in chat_messages())
+            reply = chat_answer(text, saved=saved)
         except Exception as e:   # the model busy, unloaded or erroring: say so, keep the message
             self.send_body(json.dumps({"error": str(e)}).encode(), "application/json", status=502)
             return

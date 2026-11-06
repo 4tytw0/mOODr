@@ -17,7 +17,14 @@ mode; the model also decides when to Roll.
 The roller's dice lanes keep moving m00Dr and the 303 every bar; the producer
 modifies that. Each plan lands only when a d6 rolls --producer-needs or more
 (5: 1 in 3); otherwise the dice keep the set, and the model is told so. The
-automation lanes of a plan that landed keep running until replaced.
+model works the dice itself, per plan (its `dice`): roll once, reroll (up to
+REROLLS tries), or overrule (lands without a roll; OVERRULES_PER_HOUR, free
+when the plan answers the human). The automation lanes of a plan that landed
+keep running until replaced.
+
+The page chat goes through the plans: a new message from the human wakes the
+producer early, the plan's `reply` is its answer, and the chat shows that reply
+with what the plan's actions did (server.py waits for it in the replies here).
 """
 import asyncio
 import difflib
@@ -60,6 +67,11 @@ NOTES_KEPT = 8
 # The page chat (surfaces/server.py writes it): what the human listening said, and what
 # you answered there. Messages since the last plan go into the next plan's prompt.
 CHAT_FILE = NOTES_FILE.with_name("m00drc-chat.json")
+REPLIES_KEPT = 12             # chat answers kept in NOTES_FILE for server.py to pick up
+PLAN_TIMEOUT = 300            # s for one plan; Ornith takes 70-160 s, more with a chat queued
+# Working the dice: per plan the model rolls once, rerolls (up to REROLLS tries), or
+# overrules them (OVERRULES_PER_HOUR; an overrule that answers the human is free).
+REROLLS, OVERRULES_PER_HOUR = 3, 6
 # Requests for improvements: the model asks for what it doesn't have; the human approves
 # them on the audio page (server.py's /requests) and Claude builds approved ones in a
 # coding session, then marks them done. Kept across reboots, outside git.
@@ -114,17 +126,22 @@ PLAN_SCHEMA = {
     "type": "object",
     "properties": {
         "notes": {"type": "string", "maxLength": 600},
+        "reply": {"type": "string", "maxLength": 600},
         "actions": {"type": "array", "maxItems": 12, "items": {
             "type": "object",
             "properties": {
                 "do": {"enum": ["set", "fader", "sidechain", "bass", "acid", "automate", "break", "sample", "fx",
                                 "roll", "request", "read", "ask_claude"]},
                 "target": {"type": "string", "maxLength": 60},
-                "value": {"type": "string", "maxLength": 400},
+                # A number is allowed too: a string-only value made the model's "value": 0.8
+                # come out as junk ("," or "}, {") once the grammar forced a quote.
+                "value": {"anyOf": [{"type": "string", "maxLength": 400}, {"type": "number"}]},
                 "beats": {"type": "number"}},
             "required": ["do", "target", "value", "beats"]}},
+        "dice": {"enum": ["roll", "reroll", "overrule"]},
+        "dice_why": {"type": "string", "maxLength": 160},
         "next_bars": {"type": "integer", "minimum": 1, "maximum": 16}},
-    "required": ["notes", "actions", "next_bars"]}
+    "required": ["notes", "reply", "actions", "dice", "dice_why", "next_bars"]}
 
 
 def norm(text: str) -> str:
@@ -256,6 +273,11 @@ class Producer:
         self.claude_pending: dict[str, asyncio.Task] = {}
         self.die = random.Random()        # gates each plan (not the roller's seeded stream)
         self.needs = getattr(self.args, "producer_needs", 5)
+        self.overrules: list[float] = []  # when it overruled the dice (not answering the human), for the cap
+        self.replies: list[dict] = []     # chat answers for server.py: {"to": message time, "text": ...}
+        self.chat_ack = 0.0               # newest human message the producer has seen (server.py waits on it)
+        self.chat_wake = asyncio.Event()  # set by _watch_chat: a new message, plan now
+        self.chat_task: asyncio.Task | None = None
         self.lanes: dict[str, dict] = {}  # automation, by lane key ("acid cutoff", "fader chords", ...)
         self.lane_task: asyncio.Task | None = None
         try:
@@ -295,8 +317,9 @@ files. You have a plan for this set: keep it in your notes, build it section by 
 section, use tension and release, space and silence. You're asked again after \
 next_bars bars, and see your notes and what your actions did.
 
-Answer in JSON: notes (your running plan, for yourself), actions (what to do now, in \
-order), next_bars. Each action has do, target, value (text) and beats (how long a \
+Answer in JSON: notes (your running plan, for yourself), reply (what you say to the \
+human in the page chat: "" if they haven't said anything new), actions (what to do now, in \
+order), dice and dice_why (below), next_bars. Each action has do, target, value (text) and beats (how long a \
 fader move takes; 0 = at once; 0 where it doesn't apply):
 - set: target a m00Dr control, value one it accepts:
 {accepted}
@@ -347,12 +370,20 @@ a voice works, what a sound would take, why something sounds wrong. At most {CLA
 Library packs: {', '.join(packs)}. Search with one to three plain words (kick, clap, vox, \
 amen, jungle, pad, riser, noise...); every result tells you what it searched for.
 The roller's dice move m00Dr and the 303 every bar on their own. You modify what they \
-do, but only when your die comes up: each plan lands only on a d6 roll of {self.needs}+ \
-({7 - self.needs} in 6); otherwise the dice keep the set and you're told so next time. So \
-make each plan count, and put the movement you want in automation lanes: they keep \
-running after a plan lands, until you replace them.
-Only your actions change the set: your notes are for you, and nothing in them happens \
-unless an action does it.
+do, and you work your own die, a d6 that needs {self.needs}+ ({7 - self.needs} in 6), with dice:
+- roll: one roll; if it misses, the dice keep the set and you're told so next time.
+- reroll: up to {REROLLS} rolls, the plan lands on the first that makes it.
+- overrule: the plan lands, no roll. When it answers something the human just asked \
+for, it's free and you should use it; otherwise at most {OVERRULES_PER_HOUR} an hour \
+(you're shown how many are left). Save those for moves the set really needs.
+dice_why: a few words on why you chose it. Put the movement you want in automation \
+lanes: they keep running after a plan lands, until you replace them.
+Only your actions change the set: your notes and your reply are words, and nothing in \
+them happens unless an action does it. When the human asks for something, do it with \
+actions in this plan (set bpm for the tempo, set for m00Dr's sounds, kits and parts, fader, \
+break, sample...). If no action can do it, say so in reply and file a request for it; \
+never tell them you did something your actions don't do. The chat shows them your reply \
+and then what each action did.
 The human can override you: a fader they've moved has a ceiling your moves stay \
 under, shown with the mixer. A limiter protects the speakers."""
 
@@ -387,6 +418,8 @@ under, shown with the mixer. A limiter protects the speakers."""
                 f"Samples sounding: {', '.join(n for _, n in self.playing) or 'none'}\n"
                 f"Automation running: {self._lanes_text()}\n"
                 f"Your requests: {self._requests_text()}\n"
+                f"Dice: needs {self.needs}+; overrules left this hour: {self._overrules_left()} "
+                f"(answering the human is free).\n"
                 + self._reads_text() + self._claude_text() +
                 f"Your notes: {self.notes or '(none yet: this is the start of the set)'}\n"
                 f"What your last actions did:\n" + ("\n".join(self.history) or "(nothing yet)")
@@ -433,33 +466,50 @@ under, shown with the mixer. A limiter protects the speakers."""
             flagged.append(res)
         return flagged
 
+    def _overrules_left(self) -> int:
+        now = time.monotonic()
+        self.overrules = [t for t in self.overrules if now - t < 3600]
+        return max(OVERRULES_PER_HOUR - len(self.overrules), 0)
+
+    @staticmethod
+    def _chat_messages() -> list[dict]:
+        try:
+            return json.loads(CHAT_FILE.read_text()).get("messages", [])
+        except (OSError, ValueError, AttributeError):
+            return []
+
+    def _unanswered(self) -> list[dict]:
+        """The human's chat messages since the last plan that answered the chat."""
+        return [m for m in self._chat_messages() if m.get("role") == "user" and m.get("time", 0) > self.chat_seen]
+
     def _chat_text(self) -> str:
         """The page chat since the last plan, for the prompt ("" if nothing new)."""
-        try:
-            messages = json.loads(CHAT_FILE.read_text()).get("messages", [])
-        except (OSError, ValueError, AttributeError):
-            return ""
-        self._chat_upto = time.time()
+        messages = self._chat_messages()
+        self._chat_upto = max([self.chat_seen] + [m.get("time", 0) for m in messages if m.get("role") == "user"])
         new = [m for m in messages if m.get("time", 0) > self.chat_seen]
         if not any(m.get("role") == "user" for m in new):
             return ""
-        lines = "\n".join(("The human: " if m["role"] == "user" else "You (in the chat): ") + str(m.get("text", ""))
-                          for m in new[-8:])
-        return ("\nThe human listening talked to you in the page chat since your last plan (newest last):\n"
-                f"{lines}\nWeigh it like a request from someone in the room: you still decide, but say in "
-                "your notes what you did about it.")
+        earlier = [m for m in messages if m.get("time", 0) <= self.chat_seen][-4:]
+        def line(m):
+            return ("The human: " if m["role"] == "user" else "You (in the chat): ") + str(m.get("text", ""))
+        context = ("Earlier in the chat:\n" + "\n".join(map(line, earlier)) + "\n") if earlier else ""
+        return ("\n" + context + "NEW from the human listening, since your last plan (newest last):\n"
+                + "\n".join(map(line, new[-8:]))
+                + "\nAnswer them in reply, and do what they ask with actions in this plan (overrule the "
+                "dice: answering them is free). If you can't do it with your actions, say so and file a "
+                "request.")
 
     def ask(self) -> dict | None:
         """Blocking: the model's plan, or None."""
         self.prompt = self._user()
-        body = {"model": self.args.model, "max_tokens": 900, "temperature": 0.8,
+        body = {"model": self.args.model, "max_tokens": 1200, "temperature": 0.8,
                 "chat_template_kwargs": {"enable_thinking": False},
                 "response_format": {"type": "json_schema", "json_schema": {"name": "plan", "schema": PLAN_SCHEMA}},
                 "messages": [{"role": "system", "content": self.system}, {"role": "user", "content": self.prompt}]}
         request = urllib.request.Request(f"{self.args.api.rstrip('/')}/v1/chat/completions",
                                          json.dumps(body).encode(), {"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(request, timeout=180) as response:
+            with urllib.request.urlopen(request, timeout=PLAN_TIMEOUT) as response:
                 return json.loads(json.load(response)["choices"][0]["message"]["content"])
         except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
             print(f"producer: no plan ({e})", flush=True)
@@ -471,18 +521,84 @@ under, shown with the mixer. A limiter protects the speakers."""
         """Adds this plan's notes, in full (self.notes is cut to 600 for the prompt), and
         what its actions did to NOTES_FILE, for the audio page and its chat. Best effort."""
         notes = str(notes).strip()[:4000]
-        if not notes:
-            return
-        self.feed = (self.feed + [{"time": time.time(), "took": round(took), "notes": notes,
-                                   "actions": actions or []}])[-NOTES_KEPT:]
+        if notes:
+            self.feed = (self.feed + [{"time": time.time(), "took": round(took), "notes": notes,
+                                       "actions": actions or []}])[-NOTES_KEPT:]
+        self._write_feed()
+
+    def _write_feed(self) -> None:
+        """NOTES_FILE: the notes, plus the chat's replies and acknowledgement for server.py."""
         state = self.prompt.removesuffix("\nPlan the next stretch.")
         tmp = NOTES_FILE.with_suffix(".tmp")
         try:
             tmp.write_text(json.dumps({"model": getattr(self.roller.args, "model", None), "api": self.args.api,
-                                       "state": state, "toggles": self.toggles(), "notes": self.feed}))
+                                       "state": state, "toggles": self.toggles(), "notes": self.feed,
+                                       "chat_ack": self.chat_ack, "replies": self.replies,
+                                       "heartbeat": time.time()}))
             tmp.replace(NOTES_FILE)
         except OSError:
             pass
+
+    def _answer_chat(self, reply: str, results: list[str], upto: float) -> None:
+        """The plan's answer to the human, with what its actions did, for server.py to post."""
+        if upto <= 0:
+            return
+        did = "\n".join(f"· {r}" for r in results) if results else "· (no actions)"
+        text = (str(reply).strip() or "(no words, just moves)") + "\n\nWhat that plan did:\n" + did
+        self.replies = (self.replies + [{"to": upto, "time": time.time(), "text": text}])[-REPLIES_KEPT:]
+        self._write_feed()
+
+    async def _watch_chat(self) -> None:
+        """Every second: a new message from the human is acknowledged at once (server.py
+        knows the producer has it) and wakes the plan loop."""
+        beat = 0.0
+        while True:
+            try:
+                newest = max((m.get("time", 0) for m in self._chat_messages() if m.get("role") == "user"), default=0)
+                acked = newest > self.chat_ack
+                if acked:
+                    self.chat_ack = newest
+                    if newest > self.chat_seen:
+                        self.chat_wake.set()
+                if acked or time.time() - beat > 10:
+                    beat = time.time()
+                    self._write_feed()   # the ack, and a heartbeat: server.py falls back to talk-only without one
+            except Exception as e:   # never take the set down over the chat
+                print(f"producer: chat watch: {e}", flush=True)
+            await asyncio.sleep(1)
+
+    async def _wait(self, seconds: float) -> bool:
+        """Sleeps up to `seconds`; True if the human's chat woke it early."""
+        self.chat_wake.clear()
+        if self._unanswered():
+            return True
+        try:
+            await asyncio.wait_for(self.chat_wake.wait(), seconds)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    def _dice(self, plan: dict, answering: bool) -> tuple[bool, str]:
+        """Works the plan's dice; (lands, what happened)."""
+        how = norm(plan.get("dice", "roll"))
+        why = str(plan.get("dice_why", "")).strip()[:160]
+        why = f" ({why})" if why else ""
+        if how == "overrule":
+            if answering:
+                return True, f"overruled the dice, answering the human{why}"
+            if self._overrules_left():
+                self.overrules.append(time.monotonic())
+                return True, f"overruled the dice{why}; {self._overrules_left()} overrules left this hour"
+            how, why = "reroll", f" (wanted to overrule, none left this hour){why}"
+        tries = REROLLS if how == "reroll" else 1
+        rolls = []
+        for _ in range(tries):
+            rolls.append(self.die.randint(1, 6))
+            if rolls[-1] >= self.needs:
+                break
+        lands = rolls[-1] >= self.needs
+        said = f"{'re' if len(rolls) > 1 else ''}rolled {', '.join(map(str, rolls))}, needs {self.needs}+"
+        return lands, f"{said}: {'the plan lands' if lands else 'the dice keep the set'}{why}"
 
     def _unload_model(self) -> None:
         """Blocking: unloads llama-swap's model if it's this producer's (not one someone is chatting with)."""
@@ -498,9 +614,10 @@ under, shown with the mixer. A limiter protects the speakers."""
 
     async def run(self, ws) -> None:
         print(f"producer: on, {len(self.library.get('samples', []))} library samples", flush=True)
+        self.chat_task = self.chat_task or asyncio.create_task(self._watch_chat())
         stopped_since = None
         while True:
-            if not self.roller.state.get("playing"):
+            if not self.roller.state.get("playing") and not self._unanswered():
                 # Paused with the transport: no plans, the lanes hold (see _run_lanes), and
                 # after UNLOAD_AFTER the model is unloaded. Play reloads it with the next plan.
                 stopped_since = stopped_since or time.monotonic()
@@ -515,31 +632,38 @@ under, shown with the mixer. A limiter protects the speakers."""
             plan = await asyncio.to_thread(self.ask)
             took = time.monotonic() - started
             bars = DEFAULT_BARS
-            if plan and not self.roller.state.get("playing"):
+            upto = self._chat_upto if self._chat_upto > self.chat_seen else 0.0   # the chat this plan answers
+            if upto:
+                self.chat_seen = upto   # answered either way, so an unlanded plan doesn't loop on it
+            if plan and not self.roller.state.get("playing") and not upto:
                 print("producer: m00Dr stopped while planning; plan discarded", flush=True)
                 continue
+            if not plan:
+                self._answer_chat("My plan didn't come back (the model timed out or failed). Say it again "
+                                  "and I'll try next plan.", [], upto)
             if plan:
                 self.notes = plan.get("notes", "")[:600]
                 bars = min(max(int(plan.get("next_bars", DEFAULT_BARS)), 1), 16)
                 print(f"producer ({took:.0f}s): {self.notes}", flush=True)
-                roll = self.die.randint(1, 6)
-                if roll < self.needs:
-                    print(f"producer: rolled {roll}, needs {self.needs}: the dice keep the set", flush=True)
-                    self.history = (self.history + [f"your last plan didn't land: your die rolled {roll}, "
-                                                    f"it needed {self.needs}+; the dice kept the set"])[-HISTORY:]
-                    self._publish_notes(took, plan.get("notes", ""),
-                                        [f"not applied: rolled {roll}, needs {self.needs}+"])
-                    await asyncio.sleep(bars * 240 / self.roller.bpm())
+                if upto:
+                    print(f"producer: reply: {str(plan.get('reply', ''))[:300]}", flush=True)
+                lands, dice = self._dice(plan, bool(upto))
+                print(f"producer: {dice}", flush=True)
+                if not lands:
+                    self.history = (self.history + [f"your last plan didn't land: {dice}"])[-HISTORY:]
+                    self._publish_notes(took, plan.get("notes", ""), [f"not applied: {dice}"])
+                    self._answer_chat(plan.get("reply", ""), [f"nothing: {dice}"], upto)
+                    await self._wait(bars * 240 / self.roller.bpm())
                     continue
-                print(f"producer: rolled {roll}: the plan lands", flush=True)
-                self.chat_seen = self._chat_upto   # the chat it was shown has been answered
-                results = []
+                results = [dice]
                 for action in plan.get("actions", [])[:12]:
                     try:
                         result = await self.apply(ws, action)
                     except Exception as e:   # one bad action mustn't stop the set
                         result = f"{action.get('do')} {action.get('target')}: failed ({e})"
                     print(f"producer:   {result}", flush=True)
+                    if any(f in result.lower() for f in FAILED):
+                        print(f"producer:     as sent: {json.dumps(action)[:300]}", flush=True)
                     results.append(result)
                 await asyncio.sleep(0.5)   # let m00Dr's state echo this plan's switches
                 results = self._flag_silent(results)
@@ -548,10 +672,14 @@ under, shown with the mixer. A limiter protects the speakers."""
                         print(f"producer:   ^ {result.rsplit(' (', 1)[1][:-1]}", flush=True)
                 self.history = (self.history + results)[-HISTORY:]
                 self._publish_notes(took, plan.get("notes", ""), results)
+                self._answer_chat(plan.get("reply", ""), results, upto)
                 print(f"producer: next in {bars} bars", flush=True)
-            await asyncio.sleep(bars * 240 / self.roller.bpm())
+            if await self._wait(bars * 240 / self.roller.bpm()):
+                print("producer: the human said something: planning now", flush=True)
 
     async def stop(self) -> None:
+        if self.chat_task:
+            self.chat_task.cancel()
         for task in self.ramps.values():
             task.cancel()
         if self.lane_task:
@@ -563,7 +691,9 @@ under, shown with the mixer. A limiter protects the speakers."""
     # -- actions ------------------------------------------------------------------
 
     async def apply(self, ws, a: dict) -> str:
-        do, target, value = norm(a.get("do", "")), str(a.get("target", "")).strip(), str(a.get("value", "")).strip()
+        value = a.get("value", "")
+        value = f"{value:g}" if isinstance(value, (int, float)) and not isinstance(value, bool) else str(value).strip()
+        do, target = norm(a.get("do", "")), str(a.get("target", "")).strip()
         if do in ("fader", "bass", "fx", "break"):
             target = norm(target)
         beats = max(float(a.get("beats") or 0), 0.0)
@@ -603,9 +733,12 @@ under, shown with the mixer. A limiter protects the speakers."""
     async def _fader(self, ws, target, value, beats):
         try:
             level = min(max(num(value), 0.0), 1.0)
+        except ValueError:
+            return f"fader {target} {value!r}: not a level (value must be a number 0..1, like 0.75)"
+        try:
             strip = next(s for s in json.loads(MIXER_LIVE.read_text())["strips"] if s["name"] == target)
-        except (ValueError, StopIteration):
-            return f"fader {target} {value!r}: no such strip, or not a level"
+        except (OSError, ValueError, KeyError, StopIteration):
+            return f"fader {target!r}: no such strip (chords, bass, arp, fx, acid, drums, breaks)"
         if target in self.ramps:
             self.ramps[target].cancel()
         self._unlane(f"fader {target}")

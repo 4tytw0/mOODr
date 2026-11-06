@@ -199,7 +199,7 @@
     <ol id="chatlog"></ol>
     <form id="chatform"><input id="chatin" maxlength="500" autocomplete="off"
       placeholder="Ask why it did something, or tell it what you want"><button id="chatsend">Send</button></form>
-    <div id="chatstatus">It answers between plans; its next plan reads what you say.</div>
+    <div id="chatstatus">Tell it what you want: it answers with a plan and lists what its moves did.</div>
   </div>
   <iframe class="panel" id="mixer" title="Mixer" hidden></iframe>
   <iframe class="panel" id="acid" title="303" hidden></iframe>
@@ -676,12 +676,14 @@ $('chatform').onsubmit = async e => {
   const text = $('chatin').value.trim();
   if (!text || chatWaiting) return;
   chatWaiting = true; $('chatsend').disabled = true; $('chatin').value = '';
-  $('chatstatus').textContent = 'Thinking… (if it is mid-plan, that finishes first: up to a couple of minutes)';
+  $('chatstatus').textContent = 'Sending…';
   setTimeout(chatPoll, 300);
   try {
     const r = await fetch('/chat', { method: 'POST', body: JSON.stringify({ text }) });
     const d = await r.json().catch(() => ({}));
-    $('chatstatus').textContent = r.ok ? 'Its next plan will read this too.'
+    $('chatstatus').textContent = r.ok && d.queued
+      ? 'Planning now: it answers with moves, then lists what they did (1–3 minutes).'
+      : r.ok ? 'Talk only: the producer isn\'t planning right now.'
       : `No answer: ${d.error || r.statusText}. Your message is kept; the next plan still reads it.`;
   } catch { $('chatstatus').textContent = 'No answer: the server didn\'t respond.'; }
   chatWaiting = false; $('chatsend').disabled = false; chatPoll();
