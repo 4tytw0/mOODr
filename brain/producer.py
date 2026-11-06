@@ -25,6 +25,8 @@ keep running until replaced.
 The page chat goes through the plans: a new message from the human wakes the
 producer early, the plan's `reply` is its answer, and the chat shows that reply
 with what the plan's actions did (server.py waits for it in the replies here).
+A message starting with /now also cancels the plan in progress (the request is
+cut, which frees llama-server's slot), so the next plan starts at once.
 """
 import asyncio
 import difflib
@@ -38,6 +40,8 @@ import shutil
 import socket
 import tempfile
 import time
+import http.client
+import urllib.parse
 import urllib.request
 
 from .arrangement import BASS_CHANNEL, BASS_GATE_CC, GATES, WOBBLES
@@ -146,6 +150,12 @@ PLAN_SCHEMA = {
 
 def norm(text: str) -> str:
     return re.sub(r"\s+", " ", str(text)).strip().lower()
+
+
+def is_now(text: str) -> bool:
+    """A chat message sent with /now: it cancels the plan in progress."""
+    t = str(text).strip().lower()
+    return t == "/now" or t.startswith("/now ")
 
 
 def num(text: str) -> float:
@@ -278,6 +288,8 @@ class Producer:
         self.chat_ack = 0.0               # newest human message the producer has seen (server.py waits on it)
         self.chat_wake = asyncio.Event()  # set by _watch_chat: a new message, plan now
         self.chat_task: asyncio.Task | None = None
+        self.conn: http.client.HTTPConnection | None = None   # the plan request in flight
+        self.cancelled = False            # cancel() cut it: plan again at once, it's not a failure
         self.lanes: dict[str, dict] = {}  # automation, by lane key ("acid cutoff", "fader chords", ...)
         self.lane_task: asyncio.Task | None = None
         try:
@@ -491,7 +503,11 @@ under, shown with the mixer. A limiter protects the speakers."""
             return ""
         earlier = [m for m in messages if m.get("time", 0) <= self.chat_seen][-4:]
         def line(m):
-            return ("The human: " if m["role"] == "user" else "You (in the chat): ") + str(m.get("text", ""))
+            text = str(m.get("text", ""))
+            if m["role"] == "user" and is_now(text):
+                text = text.strip()[4:].strip() or "(asked you to plan right now)"
+                text += " [sent with /now: they cut your last plan short for this]"
+            return ("The human: " if m["role"] == "user" else "You (in the chat): ") + text
         context = ("Earlier in the chat:\n" + "\n".join(map(line, earlier)) + "\n") if earlier else ""
         return ("\n" + context + "NEW from the human listening, since your last plan (newest last):\n"
                 + "\n".join(map(line, new[-8:]))
@@ -506,14 +522,36 @@ under, shown with the mixer. A limiter protects the speakers."""
                 "chat_template_kwargs": {"enable_thinking": False},
                 "response_format": {"type": "json_schema", "json_schema": {"name": "plan", "schema": PLAN_SCHEMA}},
                 "messages": [{"role": "system", "content": self.system}, {"role": "user", "content": self.prompt}]}
-        request = urllib.request.Request(f"{self.args.api.rstrip('/')}/v1/chat/completions",
-                                         json.dumps(body).encode(), {"Content-Type": "application/json"})
+        url = urllib.parse.urlsplit(self.args.api)
+        conn = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=PLAN_TIMEOUT)
+        self.conn = conn   # cancel() cuts it: llama-server frees the slot when the client goes
         try:
-            with urllib.request.urlopen(request, timeout=PLAN_TIMEOUT) as response:
-                return json.loads(json.load(response)["choices"][0]["message"]["content"])
-        except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
-            print(f"producer: no plan ({e})", flush=True)
+            conn.request("POST", url.path.rstrip("/") + "/v1/chat/completions", json.dumps(body),
+                         {"Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise ValueError(f"HTTP {response.status}: {response.read()[:200]!r}")
+            return json.loads(json.load(response)["choices"][0]["message"]["content"])
+        except (OSError, ValueError, KeyError, IndexError, TypeError, http.client.HTTPException) as e:
+            if not self.cancelled:
+                print(f"producer: no plan ({e})", flush=True)
             return None
+        finally:
+            self.conn = None
+            conn.close()
+
+    def cancel(self) -> bool:
+        """Cuts the plan in progress (from the event loop, while ask() runs in its thread).
+        False if there's none."""
+        conn = self.conn
+        if conn is None or conn.sock is None:
+            return False
+        self.cancelled = True
+        try:
+            conn.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        return True
 
     # -- the loop -----------------------------------------------------------------
 
@@ -554,8 +592,12 @@ under, shown with the mixer. A limiter protects the speakers."""
         beat = 0.0
         while True:
             try:
-                newest = max((m.get("time", 0) for m in self._chat_messages() if m.get("role") == "user"), default=0)
+                users = [m for m in self._chat_messages() if m.get("role") == "user"]
+                newest = max((m.get("time", 0) for m in users), default=0)
                 acked = newest > self.chat_ack
+                if acked and any(m.get("time", 0) > self.chat_ack and is_now(m.get("text", "")) for m in users):
+                    if self.cancel():
+                        print("producer: /now: the plan in progress is cancelled", flush=True)
                 if acked:
                     self.chat_ack = newest
                     if newest > self.chat_seen:
@@ -631,8 +673,12 @@ under, shown with the mixer. A limiter protects the speakers."""
             started = time.monotonic()
             plan = await asyncio.to_thread(self.ask)
             took = time.monotonic() - started
+            if self.cancelled:   # /now: this plan didn't see the message; plan again with it
+                self.cancelled = False
+                print(f"producer: plan cancelled after {took:.0f}s; planning again now", flush=True)
+                continue
             bars = DEFAULT_BARS
-            upto = self._chat_upto if self._chat_upto > self.chat_seen else 0.0   # the chat this plan answers
+            upto =self._chat_upto if self._chat_upto > self.chat_seen else 0.0   # the chat this plan answers
             if upto:
                 self.chat_seen = upto   # answered either way, so an unlanded plan doesn't loop on it
             if plan and not self.roller.state.get("playing") and not upto:

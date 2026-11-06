@@ -199,7 +199,7 @@
     <ol id="chatlog"></ol>
     <form id="chatform"><input id="chatin" maxlength="500" autocomplete="off"
       placeholder="Ask why it did something, or tell it what you want"><button id="chatsend">Send</button></form>
-    <div id="chatstatus">Tell it what you want: it answers with a plan and lists what its moves did.</div>
+    <div id="chatstatus">Tell it what you want: it answers with a plan and lists what its moves did. Start with /now to cut a plan in progress short.</div>
   </div>
   <iframe class="panel" id="mixer" title="Mixer" hidden></iframe>
   <iframe class="panel" id="acid" title="303" hidden></iframe>
@@ -682,7 +682,8 @@ $('chatform').onsubmit = async e => {
     const r = await fetch('/chat', { method: 'POST', body: JSON.stringify({ text }) });
     const d = await r.json().catch(() => ({}));
     $('chatstatus').textContent = r.ok && d.queued
-      ? 'Planning now: it answers with moves, then lists what they did (1–3 minutes).'
+      ? (/^\/now\b/i.test(text) ? 'Cut the plan in progress; planning with this now (1–3 minutes).'
+         : 'Queued: it plans after the one in progress, then lists what its moves did (/now skips the wait).')
       : r.ok ? 'Talk only: the producer isn\'t planning right now.'
       : `No answer: ${d.error || r.statusText}. Your message is kept; the next plan still reads it.`;
   } catch { $('chatstatus').textContent = 'No answer: the server didn\'t respond.'; }
