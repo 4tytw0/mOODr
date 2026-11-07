@@ -1,8 +1,34 @@
 # m00Dr rig on the desktop — handoff
 
-## Start here (2026-11-05): the producer acts on the chat
+## Start here (2026-11-06): styles and break chops
 
-**Added 2026-11-06: styles** (`4bb72fd`, live). Genre cards in
+**State.** Branch **`producer-dice-chat`**, 3 new commits on top of 2026-11-05's (`4bb72fd`
+styles, `602e021` chops, `9d1f625` chop extras): plus this HANDOFF commit;
+**none of today's is pushed, and the branch isn't merged into `main`.** The rig was left **running** with all of it
+live (m00Dr playing; `m00dr-breaks` and `m00drc-roller` restarted on the new code at 18:06).
+Models unchanged: Ornith 35B plans, Spark 4B answers the chat.
+
+**Heard:** Tyler: "sounding better already" (with chops live). The producer took up chops by
+itself within a minute of the restart: `roll-end`, locked. It hasn't used the new marks (ghost,
+reverse, ratchet, pitch) yet, and no plan has taken a style on yet. The first plan after the styles
+restart (Spark, answering an old "house" message) switched arp, drums and bass off instead: the
+"says more than it does" problem below still stands.
+
+**What the producer can do now (on top of 2026-11-05):**
+- `style <name>`: take on a genre card (its settings in the rig's controls go into the instructions).
+- `chop <named chop>` / `chop sequence "<1-4 bars>"`: rearrange the break inside its bar, with
+  marks per step; `lock` / `unlock` / `straight` for the dice.
+
+**Next:**
+1. Listen for the marks and for styles; try "go dub techno" or "/now ratchet the break into the
+   drop" in the chat.
+2. Slice labels (kick/snare/hat), the most useful chop follow-up (list below).
+3. Chop hints in the genre cards (offered, not done).
+4. Pinned instructions; push and merge `producer-dice-chat` (both from 2026-11-05).
+
+### Styles (`4bb72fd`)
+
+Genre cards in
 `brain/styles/<name>.md` (acid-techno, dub-techno, deep-house, minimal-techno, detroit-techno,
 hard-techno, jungle, electro, ambient, trance): the feel, reference tracks, and the settings in this
 rig's controls (bpm, mode, chordSound, drumSource, bass gate, 303 knobs, sidechain, break search
@@ -12,7 +38,9 @@ prefix cache keeps it) until changed. Saved in `~/.local/state/m00drc/style.txt`
 to set it by hand (read before each plan). Ask in the chat ("go dub techno") and it should take the
 style on and start moving toward it. Cost: ~+400 tokens of system prompt, ~+350 with a card on.
 
-**Added 2026-11-06: break chops (MVP).** The producer can rearrange the break inside its current
+### Break chops (`602e021`)
+
+The producer can rearrange the break inside its current
 bar. A `chop` action sets a base order of 16 symbols per bar (`0`-`F` a slice, `.` silence, `-` ring
 on), 1-4 bars looping: its own (`target sequence`) or a named one from `brain/chops.json` (14:
 stutter-end, roll-end, cut-end, sparse, fill-4, drop-4...). The roller's I Ching dice keep chopping on
@@ -22,14 +50,16 @@ sends CC 25 on ch8; `voices/breaks/player.py` loads it at the next bar line and 
 restarts. The prompt shows the chop and what it hits on the current break (`x...x.x.xxxxxxxx`).
 Hear one offline: `cd voices/breaks && uv run player.py --demo out.wav 3 "0123456789ABCCCC|0...4...8...C..."`.
 
-**Added 2026-11-06 (later): per-step extras.** Marks after a slice: `g` ghost (gain 0.35), `r`
+### Per-step extras (`9d1f625`)
+
+Marks after a slice: `g` ghost (gain 0.35), `r`
 reversed, `*` one more hit inside the 16th (a ratchet, up to 4: `4***`), `^`/`v` pitch up/down 3
 semitones each (to an octave). Example: `0123 4567 89AB C*D**E^F^^`. 20 named chops now (added
 ratchet-end, rise-end, ghosts, reverse-end, drop-pitch, fill-ratchet-4). The producer's hit map keeps
 the marks (`x*.**`). Measured on renders: ghosts at 0.31x, ratchets re-attack evenly through the
-16th, reversed and pitched bars differ from straight. Not yet heard by ear.
+16th, reversed and pitched bars differ from straight.
 
-**Break chops: to polish and extend later**
+### Break chops: to polish and extend later
 - **Slice labels:** mark each slice kick / snare / hat (`K.h.S.hKK.h.S.h.`) by band energy in
   `tools/transient_map.py`, stored with the transients for the built-ins (`breaks.json`) and library
   cuts (`cut_breaks.py`). Today the model only sees where hits are, not what they are, so
@@ -44,7 +74,9 @@ the marks (`x*.**`). Measured on renders: ghosts at 0.31x, ratchets re-attack ev
 - **The page:** show the current chop and who owns it; maybe a chop field for the human.
 - The menu arranger (`--arrange model`) doesn't use chops; only producer mode does.
 
-**State.** The live checkout is on branch **`producer-dice-chat`** (3 commits on `main` `31fd66f`:
+## 2026-11-05: the producer acts on the chat
+
+**State (as of 2026-11-05; see 2026-11-06 above).** The live checkout is on branch **`producer-dice-chat`** (3 commits on `main` `31fd66f`:
 `a5a21c2`, `5118109`, `58a0e49`). It is **not pushed or merged**. The rig was left **running**
 (m00Dr playing, roller on). The 2026-10-31 section below is still right about the layout; its
 producer model (Qwen `music175`) has been replaced.
