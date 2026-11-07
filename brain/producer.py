@@ -86,6 +86,17 @@ REQUESTS_SHOWN = 8
 # into the next plan's prompt. "m00Dr/<path>" or "samples/<path>"; a folder lists its files.
 READ_ROOTS = {"m00Dr": REPO, "samples": SAMPLES}
 READS_PER_PLAN, READ_CHARS, READ_TOTAL = 2, 6000, 9000
+# Styles: genre cards, brain/styles/<name>.md ("# Title", a one-line summary, then the card:
+# the feel, reference tracks, and the settings in this rig's controls). Every style's summary
+# is in the instructions; the card of the one taken on (the style action, or the human writing
+# a name to STYLE_FILE; checked before each plan) is in them in full. Ornith knew the genres
+# only as words: the cards say them in control names and values.
+STYLES = REPO / "brain" / "styles"
+STYLE_FILE = pathlib.Path.home() / ".local/state/m00drc/style.txt"
+STYLE_ALIASES = {"dnb": "jungle", "d&b": "jungle", "drum-and-bass": "jungle", "drum-&-bass": "jungle",
+                 "breakbeat": "jungle", "house": "deep-house", "industrial": "hard-techno",
+                 "acid": "acid-techno", "dub": "dub-techno", "detroit": "detroit-techno",
+                 "minimal": "minimal-techno", "beatless": "ambient", "downtempo": "ambient"}
 # Asking Claude: a headless Claude Code on the desktop that can only read (Read, Grep, Glob;
 # --strict-mcp-config also drops the account's connectors, which --tools alone leaves on)
 # the repo and the sample library, sent the voices' live state; its answer comes back in a
@@ -135,7 +146,7 @@ PLAN_SCHEMA = {
             "type": "object",
             "properties": {
                 "do": {"enum": ["set", "fader", "sidechain", "bass", "acid", "automate", "break", "sample", "fx",
-                                "roll", "request", "read", "ask_claude"]},
+                                "roll", "request", "read", "ask_claude", "style"]},
                 "target": {"type": "string", "maxLength": 60},
                 # A number is allowed too: a string-only value made the model's "value": 0.8
                 # come out as junk ("," or "}, {") once the grammar forced a quote.
@@ -240,6 +251,22 @@ class Resolver:
         return terms, [x for _, _, x in scored]
 
 
+def load_styles() -> dict[str, dict]:
+    """The genre cards by file stem: {"title", "summary", "card"}."""
+    out = {}
+    for path in sorted(STYLES.glob("*.md")):
+        if path.name == "README.md":
+            continue
+        try:
+            lines = path.read_text().strip().splitlines()
+        except OSError:
+            continue
+        if len(lines) >= 2:
+            out[path.stem] = {"title": lines[0].lstrip("#").strip(), "summary": lines[1].strip(),
+                              "card": "\n".join(lines[2:]).strip()}
+    return out
+
+
 def describe_control(name: str, c: dict) -> str | None:
     """What a m00Dr control accepts, for the system prompt; slots are listed live."""
     if name.startswith("slot"):
@@ -310,6 +337,8 @@ class Producer:
             self.sidechain_now = float(json.loads(MIXER_LIVE.read_text())["sidechain"])
         except (OSError, ValueError, KeyError, TypeError):
             self.sidechain_now = 0.5
+        self.styles = load_styles()
+        self.style = self._saved_style()   # a key of self.styles, or ""
         self._refresh_library()
 
     def _refresh_library(self) -> None:
@@ -393,6 +422,13 @@ most {READS_PER_PLAN} per plan.
 read the rig's code, the sample library and the voices' live state, but change nothing. Its \
 answer arrives in a later plan (a minute or two). Ask what your own reads can't answer: how \
 a voice works, what a sound would take, why something sounds wrong. At most {CLAUDE_PER_HOUR} an hour.
+- style: target one of the styles below, or off; value "". You take that style on: its card \
+(the feel, reference tracks, the settings in this rig's controls, how it's arranged, what \
+to avoid) is in these instructions from your next plan until you change it. Take one on at \
+the start of a set, when the human names a genre, an artist or a feel, or to change direction. \
+Then move the set toward the card's settings over a few plans, with actions: taking a style \
+on changes nothing you can hear by itself.
+Styles: {self._styles_text()}
 Library packs: {', '.join(packs)}. Search with one to three plain words (kick, clap, vox, \
 amen, jungle, pad, riser, noise...); every result tells you what it searched for.
 The roller's dice move m00Dr and the 303 every bar on their own. You modify what they \
@@ -411,7 +447,58 @@ break, sample...). If no action can do it, say so in reply and file a request fo
 never tell them you did something your actions don't do. The chat shows them your reply \
 and then what each action did.
 The human can override you: a fader they've moved has a ceiling your moves stay \
-under, shown with the mixer. A limiter protects the speakers."""
+under, shown with the mixer. A limiter protects the speakers.{self._style_card()}"""
+
+    def _styles_text(self) -> str:
+        return "; ".join(f"{k} ({s['summary']})" for k, s in self.styles.items()) or "none"
+
+    def _style_card(self) -> str:
+        s = self.styles.get(self.style)
+        if not s:
+            return "\n\nNo style taken on: choose one with the style action."
+        return (f"\n\nThe style you've taken on: {s['title']} ({self.style}). {s['summary']}\n{s['card']}\n"
+                "It's your home base, not a cage: the human's requests come first, and contrast "
+                "(a breakdown, an interlude) is part of any style.")
+
+    def _match_style(self, name: str) -> str | None:
+        """A style key from a name the model or the human wrote (\"dub techno\", \"Detroit\", \"dnb\"...)."""
+        key = norm(name).replace(" ", "-").replace("_", "-")
+        if not key:
+            return None
+        key = STYLE_ALIASES.get(key, key)
+        if key in self.styles:
+            return key
+        names = {k: k for k in self.styles} | {norm(s["title"]): k for k, s in self.styles.items()}
+        hit = next((k for n, k in names.items() if key in n.replace(" ", "-") or n in key), None)
+        if hit:
+            return hit
+        close = difflib.get_close_matches(key, list(names), n=1, cutoff=0.6)
+        return names[close[0]] if close else None
+
+    def _saved_style(self) -> str:
+        try:
+            return self._match_style(STYLE_FILE.read_text()) or ""
+        except OSError:
+            return ""
+
+    def _sync_style(self) -> None:
+        """Before each plan: a card edited on disk, or a style the human wrote to STYLE_FILE."""
+        styles = load_styles()
+        changed = styles != self.styles
+        self.styles = styles
+        style = self._saved_style()
+        if style != self.style:
+            print(f"producer: style {style or 'off'} (from {STYLE_FILE.name})", flush=True)
+            self.style, changed = style, True
+        if changed:
+            self.system = self._system()
+
+    def _save_style(self) -> None:
+        try:
+            STYLE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            STYLE_FILE.write_text(self.style + "\n")
+        except OSError:
+            pass
 
     def _user(self) -> str:
         r = self.roller
@@ -532,6 +619,7 @@ under, shown with the mixer. A limiter protects the speakers."""
     def ask(self) -> dict | None:
         """Blocking: the model's plan, or None. A plan that answers the human runs on
         --chat-model (fast, fits the GPU) when one is set; the others on --model."""
+        self._sync_style()
         self.prompt = self._user()
         answering = "NEW from the human" in self.prompt
         self.plan_model = (getattr(self.args, "chat_model", None) or self.args.model) if answering else self.args.model
@@ -1255,6 +1343,23 @@ under, shown with the mixer. A limiter protects the speakers."""
         on = not (norm(target) == "atmos" and norm(value) == "off")
         await self._note(FX_CHANNEL, note, 100 if on else 0)
         return f"fx {target}{'' if on else ' off'}"
+
+    async def _style(self, ws, target, value, beats):
+        name = str(target or value).strip()
+        if norm(name) in ("off", "none", "no style"):
+            self.style = ""
+            result = "style off: no card in your instructions"
+        else:
+            key = self._match_style(name)
+            if key is None:
+                return f"style {name!r}: no such style; one of {', '.join(self.styles)}"
+            if key == self.style:
+                return f"style {key}: already taken on"
+            self.style = key
+            result = f"style {key}: taken on; its card is in your instructions from the next plan"
+        self._save_style()
+        self.system = self._system()
+        return result
 
     async def _roll(self, ws, target, value, beats):
         if not self.args.dry_run:

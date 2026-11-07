@@ -2,6 +2,16 @@
 
 ## Start here (2026-11-05): the producer acts on the chat
 
+**Added 2026-11-06 (uncommitted, not yet live: needs a roller restart): styles.** Genre cards in
+`brain/styles/<name>.md` (acid-techno, dub-techno, deep-house, minimal-techno, detroit-techno,
+hard-techno, jungle, electro, ambient, trance): the feel, reference tracks, and the settings in this
+rig's controls (bpm, mode, chordSound, drumSource, bass gate, 303 knobs, sidechain, break search
+words), the arrangement, what to avoid. Every summary is in the producer's instructions; a new
+`style` action takes one on, and its whole card stays in the system prompt (so llama-server's
+prefix cache keeps it) until changed. Saved in `~/.local/state/m00drc/style.txt`; write a name there
+to set it by hand (read before each plan). Ask in the chat ("go dub techno") and it should take the
+style on and start moving toward it. Cost: ~+400 tokens of system prompt, ~+350 with a card on.
+
 **State.** The live checkout is on branch **`producer-dice-chat`** (3 commits on `main` `31fd66f`:
 `a5a21c2`, `5118109`, `58a0e49`). It is **not pushed or merged**. The rig was left **running**
 (m00Dr playing, roller on). The 2026-10-31 section below is still right about the layout; its
