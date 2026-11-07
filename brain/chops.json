@@ -1,0 +1,17 @@
+{
+ "_about": "Named chops for the producer's chop action. Each bar is 16 symbols, one per 16th of the break's current bar: 0-F plays that slice, . is silence, - lets the slice before ring on. 1-4 bars, looping. Slice 0 is beat 1, 4 beat 2, 8 beat 3, C beat 4.",
+ "straight":    {"bars": ["0123456789ABCDEF"], "about": "the break as played (the dice still edit it)"},
+ "first-half":  {"bars": ["0123456701234567"], "about": "the first two beats twice: tighter, more insistent"},
+ "second-half": {"bars": ["89ABCDEF89ABCDEF"], "about": "the last two beats twice: the backbeat side"},
+ "beat-repeat": {"bars": ["0123012301230123"], "about": "beat 1 looped: a tension bar or a build"},
+ "stutter-end": {"bars": ["0123456789ABCCCC"], "about": "the last beat stutters: a fill at a phrase end"},
+ "roll-end":    {"bars": ["0123456744444444"], "about": "the second half rolls on slice 4 (beat 2, a snare in most breaks): a snare-roll build"},
+ "cut-end":     {"bars": ["0123456789AB...."], "about": "the last beat silent: a gap before a drop"},
+ "sparse":      {"bars": ["0...4...8...C..."], "about": "only the first 16th of each beat: thin, for intros and breakdowns"},
+ "quarters":    {"bars": ["0---4---8---C---"], "about": "each beat's start rings through the beat: chunky, fewer edits"},
+ "holes":       {"bars": ["01.345.789.BCD.F"], "about": "the last 16th of every beat silent: choppy, lighter"},
+ "trade":       {"bars": ["012389AB4567CDEF"], "about": "beats 2 and 3 swapped: the backbeat moves"},
+ "backwards":   {"bars": ["FEDCBA9876543210"], "about": "the slices in reverse order (each still forward): a disorienting fill"},
+ "fill-4":      {"bars": ["0123456789ABCDEF", "0123456789ABCDEF", "0123456789ABCDEF", "0123456789ABCCCC"], "about": "three straight bars, a stutter fill on the fourth"},
+ "drop-4":      {"bars": ["0123456789ABCDEF", "0123456789ABCDEF", "0123456789ABCDEF", "0123456789AB...."], "about": "three straight bars, the fourth cut short: a gap every phrase"}
+}

@@ -34,9 +34,16 @@ What plays comes from m00Drc's roller, on MIDI ch8 (BREAKS_CHANNEL):
     the lower trigram swaps it with the pair half a bar on, and in the upper
     trigram repeats the pair a beat earlier, an echo. (Swaps for both
     trigrams would pair up and undo each other.)
+  * CC SEQ_CC: the producer's chop, read from SEQ_FILE at the next bar line:
+    {"bars": ["0123456789ABCDEF", ...], "dice": true}, 1-4 bars that loop. Each
+    bar is 16 symbols, one per 16th: 0-F plays that slice of the break's
+    current bar, "." is silence, "-" lets the slice before ring on. That's the
+    base order; with "dice" true the six lines above still edit it, with false
+    it plays as written. No file: straight 0-F, dice on (as before).
 
     uv run breaks.py                    # run (the m00dr-breaks user service does this)
-    uv run breaks.py --demo x.wav [N]   # render 4 bars of break N, re-chopped, for listening
+    uv run breaks.py --demo x.wav [N] [SEQ]   # render 4 bars of break N, re-chopped, for listening
+                                              # (SEQ: a chop, bars split by |, played as written)
 """
 import fcntl, json, random, subprocess, sys, threading
 from pathlib import Path
@@ -49,15 +56,37 @@ INDEX = HERE / "breaks.json"
 LIVE, LIVE_FIRST = Path.home() / ".local/state/m00drc/live-breaks", 64   # the roller's cuts (see program)
 CHOP_LINES_CC, CHOP_CHANGING_CC = 20, 21
 SYNC_CC = 24                              # "a bar starts now": starts a stopped break
+SEQ_CC = 25                               # "read SEQ_FILE at the next bar line"
+SEQ_FILE = Path.home() / ".local/state/m00drc/break-seq.json"
+SYMBOLS, REST, RING = "0123456789ABCDEF", -1, -2
+STRAIGHT = list(range(16))
 CHOP_STEPS = (2, 4, 6, 10, 12, 14)        # the 16th each line's pair starts on, bottom line first
 CLOCKS_PER_16TH = 6                       # MIDI Beat Clock: 24 per beat
 RATE_LIMITS = (0.75, 1.33)                # how far a slice is sped up/slowed to fit the 16th
 FADE = 96                                 # samples (2 ms) faded at each slice's ends: no clicks
 
 
-def chop(lines: int, changing: int) -> list[int]:
-    """The order the bar's 16 slices play in, for six lines (bit i = line i)."""
-    order = list(range(16))
+def parse_bar(text: str) -> list[int]:
+    """16 symbols (spaces ignored): a slice 0-F, "." silence (REST), "-" ring on (RING)."""
+    bar = "".join(str(text).upper().split())
+    if len(bar) != 16 or any(c not in SYMBOLS + ".-" for c in bar):
+        raise ValueError(f"{text!r}: a bar is 16 of 0-F . -")
+    return [SYMBOLS.index(c) if c in SYMBOLS else REST if c == "." else RING for c in bar]
+
+
+def read_seq(path: Path = SEQ_FILE) -> tuple[list[list[int]], bool]:
+    """The producer's base bars and whether the dice still edit them; straight and on without it."""
+    try:
+        data = json.loads(path.read_text())
+        bars = [parse_bar(b) for b in data.get("bars", [])][:4]
+        return bars or [STRAIGHT], bool(data.get("dice", True))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return [STRAIGHT], True
+
+
+def chop(lines: int, changing: int, base: list[int] = STRAIGHT) -> list[int]:
+    """The order the bar's 16 slices play in: the base edited by six lines (bit i = line i)."""
+    order = list(base)
     for line, t in enumerate(CHOP_STEPS):
         if not changing >> line & 1:
             continue
@@ -83,8 +112,10 @@ class Breaks:
         self.breaks += [None] * (128 - LIVE_FIRST)   # live slots, filled as they're picked
         self.lock = threading.Lock()
         self.current = self.pending = 0
-        self.order = list(range(16))
         self.lines = self.changing = 0
+        self.bases, self.dice = read_seq()   # the producer's chop (SEQ_FILE), kept across restarts
+        self.pending_seq = None
+        self.orders = self._orders()
         self.count = None                 # clock pulses since Start; None while stopped
         self.pulse_times: list[float] = []
         self.sixteenth = SR * 0.125       # output samples per 16th, from the clock (120 bpm until known)
@@ -143,6 +174,9 @@ class Breaks:
         with self.lock:
             if cc == CHOP_LINES_CC: self.lines = value & 63
             elif cc == CHOP_CHANGING_CC: self.changing = value & 63
+            elif cc == SEQ_CC:
+                self.pending_seq = read_seq()   # a few hundred bytes: fine under the lock
+                return
             elif cc == SYNC_CC:
                 if self.count is None:
                     # The bar's first pulse has just gone by: play its first 16th now and
@@ -153,20 +187,36 @@ class Breaks:
                     print("synced: started on a bar line without m00Dr's Start", flush=True)
                 return
             else: return
-            self.order = chop(self.lines, self.changing)
+            self.orders = self._orders()
+
+    def _orders(self):
+        return [chop(self.lines, self.changing, b) if self.dice else list(b) for b in self.bases]
 
     # Called under the lock --------------------------------------------------
     def _trigger(self, step):
         if step % 16 == 0 and self.pending != self.current:
             self.current = self.pending    # a new break waits for the bar line
             print(f"break {self.current}: {self.breaks[self.current][2]}", flush=True)
+        if step % 16 == 0 and self.pending_seq is not None:
+            (self.bases, self.dice), self.pending_seq = self.pending_seq, None
+            self.orders = self._orders()
+            print(f"chop: {' | '.join(''.join(SYMBOLS[s] if s >= 0 else '.-'[s == RING] for s in b) for b in self.bases)}"
+                  f", dice {'on' if self.dice else 'off'}", flush=True)
         audio, bars, _ = self.breaks[self.current]
         length = len(audio) / (bars * 16)  # source samples per slice
         bar = step // 16 % bars
-        start = (bar * 16 + self.order[step % 16]) * length
-        rate = min(max(length / self.sixteenth, RATE_LIMITS[0]), RATE_LIMITS[1])
-        for voice in self.voices:          # the last slice fades out under this one
+        slice_ = self.orders[step // 16 % len(self.orders)][step % 16]
+        if slice_ == RING:                 # the slice before plays on through this 16th
+            live = [v for v in self.voices if v[4] is None]
+            if live and live[-1][0] is audio:
+                live[-1][3] = min(live[-1][3] + length, len(audio) - 1)
+            return
+        for voice in self.voices:          # the last slice fades out (under this one, or into silence)
             voice[4] = voice[4] if voice[4] is not None else FADE
+        if slice_ == REST:
+            return
+        start = (bar * 16 + slice_) * length
+        rate = min(max(length / self.sixteenth, RATE_LIMITS[0]), RATE_LIMITS[1])
         self.voices.append([audio, start, rate, start + length, None])
 
     def render(self):
@@ -222,15 +272,17 @@ def midi_loop(client, breaks):
         elif isinstance(ev, ControlChangeEvent): breaks.control(ev.param, ev.value)
 
 
-def demo(path, number=0):
-    """Four bars at 120 bpm: straight, then three random chops."""
+def demo(path, number=0, seq=None):
+    """Four bars at 120 bpm: straight (or seq: bars split by |, dice off), then three random chops."""
     b = Breaks(); b.program(number); b.start()
+    b.bases, b.dice = ([parse_bar(x) for x in seq.split("|")], False) if seq else ([STRAIGHT], True)
+    b.orders = b._orders()
     rng, blocks, pulse = random.Random(3), [], SR * 0.5 / 24
     next_pulse = 0.0
     for bar in range(4):
         if bar:
             b.control(CHOP_LINES_CC, rng.getrandbits(6)); b.control(CHOP_CHANGING_CC, rng.getrandbits(6))
-            print(f"bar {bar + 1} order {b.order}")
+            print(f"bar {bar + 1} orders {b.orders}")
         for _ in range(int(2 * SR / BLOCK)):      # a bar at 120 bpm is 2 s
             while next_pulse < b.now + BLOCK:
                 b.clock(); next_pulse += pulse
@@ -254,6 +306,6 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--demo"]:
-        demo(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 0)
+        demo(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 0, sys.argv[4] if len(sys.argv) > 4 else None)
     else:
         main()

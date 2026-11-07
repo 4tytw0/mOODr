@@ -2,7 +2,7 @@
 
 ## Start here (2026-11-05): the producer acts on the chat
 
-**Added 2026-11-06 (uncommitted, not yet live: needs a roller restart): styles.** Genre cards in
+**Added 2026-11-06: styles** (`4bb72fd`, live). Genre cards in
 `brain/styles/<name>.md` (acid-techno, dub-techno, deep-house, minimal-techno, detroit-techno,
 hard-techno, jungle, electro, ambient, trance): the feel, reference tracks, and the settings in this
 rig's controls (bpm, mode, chordSound, drumSource, bass gate, 303 knobs, sidechain, break search
@@ -11,6 +11,31 @@ words), the arrangement, what to avoid. Every summary is in the producer's instr
 prefix cache keeps it) until changed. Saved in `~/.local/state/m00drc/style.txt`; write a name there
 to set it by hand (read before each plan). Ask in the chat ("go dub techno") and it should take the
 style on and start moving toward it. Cost: ~+400 tokens of system prompt, ~+350 with a card on.
+
+**Added 2026-11-06: break chops (MVP).** The producer can rearrange the break inside its current
+bar. A `chop` action sets a base order of 16 symbols per bar (`0`-`F` a slice, `.` silence, `-` ring
+on), 1-4 bars looping: its own (`target sequence`) or a named one from `brain/chops.json` (14:
+stutter-end, roll-end, cut-end, sparse, fill-4, drop-4...). The roller's I Ching dice keep chopping on
+top of it (stutters, swaps, echoes on chord changes) unless the producer locks them out (`lock` /
+`unlock`; `straight` hands it back). The producer writes `~/.local/state/m00drc/break-seq.json` and
+sends CC 25 on ch8; `voices/breaks/player.py` loads it at the next bar line and keeps it across
+restarts. The prompt shows the chop and what it hits on the current break (`x...x.x.xxxxxxxx`).
+Hear one offline: `cd voices/breaks && uv run player.py --demo out.wav 3 "0123456789ABCCCC|0...4...8...C..."`.
+
+**Break chops: to polish and extend later**
+- **Slice labels:** mark each slice kick / snare / hat (`K.h.S.hKK.h.S.h.`) by band energy in
+  `tools/transient_map.py`, stored with the transients for the built-ins (`breaks.json`) and library
+  cuts (`cut_breaks.py`). Today the model only sees where hits are, not what they are, so
+  "roll the snare" relies on slice 4 being one.
+- **Slices from any bar** of a multi-bar loop (now: only the current bar's 16).
+- **Extras per step:** ghost notes (quieter), reversed slices, ratchets (2-4 retriggers in a 16th),
+  pitch up/down.
+- **Timing:** a chop for one bar only, or "the bar before the next section", so fills land on phrase
+  ends; today a chop loops until replaced.
+- **Genre cards:** chop hints per style (jungle: amen edits, snare rolls into drops; techno: sparse
+  or none).
+- **The page:** show the current chop and who owns it; maybe a chop field for the human.
+- The menu arranger (`--arrange model`) doesn't use chops; only producer mode does.
 
 **State.** The live checkout is on branch **`producer-dice-chat`** (3 commits on `main` `31fd66f`:
 `a5a21c2`, `5118109`, `58a0e49`). It is **not pushed or merged**. The rig was left **running**

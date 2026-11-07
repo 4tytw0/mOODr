@@ -93,6 +93,12 @@ READS_PER_PLAN, READ_CHARS, READ_TOTAL = 2, 6000, 9000
 # only as words: the cards say them in control names and values.
 STYLES = REPO / "brain" / "styles"
 STYLE_FILE = pathlib.Path.home() / ".local/state/m00drc/style.txt"
+# Chopping the break: a base order for the break's current bar (voices/breaks/player.py reads
+# CHOP_FILE at the next bar line after BREAKS_SEQ_CC). The roller's dice still edit it unless
+# the producer locks them out. Named chops: brain/chops.json.
+CHOP_FILE = pathlib.Path.home() / ".local/state/m00drc/break-seq.json"
+CHOPS = REPO / "brain" / "chops.json"
+BREAKS_CH, BREAKS_SEQ_CC, CHOP_SYMBOLS = 8, 25, "0123456789ABCDEF"
 STYLE_ALIASES = {"dnb": "jungle", "d&b": "jungle", "drum-and-bass": "jungle", "drum-&-bass": "jungle",
                  "breakbeat": "jungle", "house": "deep-house", "industrial": "hard-techno",
                  "acid": "acid-techno", "dub": "dub-techno", "detroit": "detroit-techno",
@@ -146,7 +152,7 @@ PLAN_SCHEMA = {
             "type": "object",
             "properties": {
                 "do": {"enum": ["set", "fader", "sidechain", "bass", "acid", "automate", "break", "sample", "fx",
-                                "roll", "request", "read", "ask_claude", "style"]},
+                                "roll", "request", "read", "ask_claude", "style", "chop"]},
                 "target": {"type": "string", "maxLength": 60},
                 # A number is allowed too: a string-only value made the model's "value": 0.8
                 # come out as junk ("," or "}, {") once the grammar forced a quote.
@@ -267,6 +273,21 @@ def load_styles() -> dict[str, dict]:
     return out
 
 
+def chop_bar(text: str) -> str:
+    """A chop bar as the player takes it: 16 of 0-F . - (spaces dropped), or ValueError."""
+    bar = "".join(str(text).upper().split())
+    if len(bar) != 16 or any(c not in CHOP_SYMBOLS + ".-" for c in bar):
+        raise ValueError(f"{text!r} isn't 16 of 0-F . -")
+    return bar
+
+
+def chop_hits(bar: str, transients: str | None) -> str:
+    """What a chop bar hits on a break bar: x a slice with a hit, . one without, _ silence, - ring."""
+    hits = f"{int(transients, 16):016b}" if transients else None
+    return "".join("_" if c == "." else "-" if c == "-" else
+                   ("x" if hits and hits[CHOP_SYMBOLS.index(c)] == "1" else "." if hits else c) for c in bar)
+
+
 def describe_control(name: str, c: dict) -> str | None:
     """What a m00Dr control accepts, for the system prompt; slots are listed live."""
     if name.startswith("slot"):
@@ -339,6 +360,16 @@ class Producer:
             self.sidechain_now = 0.5
         self.styles = load_styles()
         self.style = self._saved_style()   # a key of self.styles, or ""
+        try:
+            self.chops = {k: v for k, v in json.loads(CHOPS.read_text()).items() if not k.startswith("_")}
+        except (OSError, ValueError):
+            self.chops = {}
+        try:
+            saved = json.loads(CHOP_FILE.read_text())
+            self.chop = {"name": saved.get("name", "own"), "bars": [chop_bar(b) for b in saved["bars"]][:4],
+                         "dice": bool(saved.get("dice", True))}
+        except (OSError, ValueError, KeyError, TypeError):
+            self.chop = {"name": "straight", "bars": ["0123456789ABCDEF"], "dice": True}
         self._refresh_library()
 
     def _refresh_library(self) -> None:
@@ -429,6 +460,17 @@ the start of a set, when the human names a genre, an artist or a feel, or to cha
 Then move the set toward the card's settings over a few plans, with actions: taking a style \
 on changes nothing you can hear by itself.
 Styles: {self._styles_text()}
+- chop: rearrange the break inside its current bar. The bar is cut into 16 slices, one per \
+16th (0-F: 0 is beat 1, 4 beat 2, 8 beat 3, C beat 4), and a chop says which slice plays on each \
+16th: "." is silence, "-" lets the slice before ring on. target sequence, value your own: 1 to 4 \
+bars of 16 symbols split by | (0123456789ABCCCC = straight with a stutter on the last beat; \
+0123456789ABCDEF|0123456789AB.... = a gap every other bar); or target a named chop below. The \
+roller's dice keep editing your chop (stutters, swaps, echoes on chord changes): value lock \
+(with a named chop, or target lock) plays it exactly as written, target unlock lets the dice \
+back in, target straight hands the break back to the dice. It starts at the next bar line \
+and loops until you change it. The break shown each time marks its hits (x); use them: \
+repeat a slice with a hit to roll it, silence one to leave a hole.
+Named chops: {"; ".join(f"{k} ({v['about']})" for k, v in self.chops.items()) or "none"}
 Library packs: {', '.join(packs)}. Search with one to three plain words (kick, clap, vox, \
 amen, jungle, pad, riser, noise...); every result tells you what it searched for.
 The roller's dice move m00Dr and the 303 every bar on their own. You modify what they \
@@ -515,8 +557,7 @@ under, shown with the mixer. A limiter protects the speakers.{self._style_card()
             mix = f"Mixer: {strips}; sidechain {mixer['sidechain']:.2f}; limiter {mixer.get('limiter_db', 0)} dB"
         except (OSError, ValueError, KeyError):
             mix = "Mixer: not reporting"
-        program = r.breaks_program
-        entry = r.live.get(program) or (r.breaks_index[program] if program < len(r.breaks_index) else None)
+        entry = self._break_entry()
         from .roller import break_text
         brk = break_text(entry) if entry else "none"
         bars = (time.monotonic() - self.started) / (240 / r.bpm())
@@ -529,6 +570,7 @@ under, shown with the mixer. A limiter protects the speakers.{self._style_card()
                 f"Bass: gate {self.bass['gate']}, wobble {self.bass['wobble']}; {self._gate_text()}. "
                 f"303 knobs you've set: {self.acid or 'none yet'}.\nBreak playing: {brk}\n"
                 f"Samples sounding: {', '.join(n for _, n in self.playing) or 'none'}\n"
+                f"Break chop: {self._chop_text()}\n"
                 f"Automation running: {self._lanes_text()}\n"
                 f"Your requests: {self._requests_text()}\n"
                 f"Dice: needs {self.needs}+; overrules left this hour: {self._overrules_left()} "
@@ -1360,6 +1402,50 @@ under, shown with the mixer. A limiter protects the speakers.{self._style_card()
         self._save_style()
         self.system = self._system()
         return result
+
+    def _break_entry(self) -> dict | None:
+        r = self.roller
+        program = r.breaks_program
+        return r.live.get(program) or (r.breaks_index[program] if program < len(r.breaks_index) else None)
+
+    def _chop_text(self) -> str:
+        c = self.chop
+        entry = self._break_entry() or {}
+        tags = entry.get("transients") or [None]
+        hits = " | ".join(chop_hits(b, tags[0]) for b in c["bars"])
+        return (f"{c['name']} {' | '.join(c['bars'])}, "
+                f"{'the dice edit it' if c['dice'] else 'locked: plays as written'}; on the break's first bar it hits {hits}")
+
+    async def _chop(self, ws, target, value, beats):
+        t, v = norm(target).replace(" ", "-"), norm(value)
+        c = dict(self.chop)
+        if t in ("lock", "unlock"):
+            c["dice"] = t == "unlock"
+        elif t in ("straight", "dice", "off", "reset", "none"):
+            c = {"name": "straight", "bars": ["0123456789ABCDEF"], "dice": True}
+        elif t in ("sequence", "own", "custom", "pattern"):
+            parts = [x for x in re.split(r"[|,;/\n]+", str(value).replace(" lock", "")) if x.strip()]
+            try:
+                bars = [chop_bar(x) for x in parts]
+            except ValueError as e:
+                return f"chop sequence: {e}; a bar is 16 symbols of 0-F . -, bars split by |"
+            if not 1 <= len(bars) <= 4:
+                return f"chop sequence {value!r}: 1 to 4 bars, split by |"
+            c = {"name": "own", "bars": bars, "dice": "lock" not in v}
+        else:
+            key = t if t in self.chops else next((k for k in self.chops if t and (t in k or k in t)), None)
+            if key is None:
+                return f"chop {target!r}: target sequence, lock, unlock, straight or one of {', '.join(self.chops)}"
+            c = {"name": key, "bars": [chop_bar(b) for b in self.chops[key]["bars"]], "dice": "lock" not in v}
+        self.chop = c
+        if not self.args.dry_run:
+            try:
+                CHOP_FILE.parent.mkdir(parents=True, exist_ok=True)
+                CHOP_FILE.write_text(json.dumps(c))
+            except OSError as e:
+                return f"chop: couldn't save it ({e})"
+        await self._cc(BREAKS_CH, BREAKS_SEQ_CC, 127)
+        return f"chop: {self._chop_text()}; from the next bar"
 
     async def _roll(self, ws, target, value, beats):
         if not self.args.dry_run:
