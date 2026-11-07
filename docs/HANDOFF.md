@@ -22,14 +22,21 @@ sends CC 25 on ch8; `voices/breaks/player.py` loads it at the next bar line and 
 restarts. The prompt shows the chop and what it hits on the current break (`x...x.x.xxxxxxxx`).
 Hear one offline: `cd voices/breaks && uv run player.py --demo out.wav 3 "0123456789ABCCCC|0...4...8...C..."`.
 
+**Added 2026-11-06 (later): per-step extras.** Marks after a slice: `g` ghost (gain 0.35), `r`
+reversed, `*` one more hit inside the 16th (a ratchet, up to 4: `4***`), `^`/`v` pitch up/down 3
+semitones each (to an octave). Example: `0123 4567 89AB C*D**E^F^^`. 20 named chops now (added
+ratchet-end, rise-end, ghosts, reverse-end, drop-pitch, fill-ratchet-4). The producer's hit map keeps
+the marks (`x*.**`). Measured on renders: ghosts at 0.31x, ratchets re-attack evenly through the
+16th, reversed and pitched bars differ from straight. Not yet heard by ear.
+
 **Break chops: to polish and extend later**
 - **Slice labels:** mark each slice kick / snare / hat (`K.h.S.hKK.h.S.h.`) by band energy in
   `tools/transient_map.py`, stored with the transients for the built-ins (`breaks.json`) and library
   cuts (`cut_breaks.py`). Today the model only sees where hits are, not what they are, so
   "roll the snare" relies on slice 4 being one.
 - **Slices from any bar** of a multi-bar loop (now: only the current bar's 16).
-- **Extras per step:** ghost notes (quieter), reversed slices, ratchets (2-4 retriggers in a 16th),
-  pitch up/down.
+- **Extras, next round:** a ghost level per step, pitch that glides across a ratchet, reversed
+  ratchets that play the slice's tail, swing.
 - **Timing:** a chop for one bar only, or "the bar before the next section", so fills land on phrase
   ends; today a chop loops until replaced.
 - **Genre cards:** chop hints per style (jungle: amen edits, snare rolls into drops; techno: sparse

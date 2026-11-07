@@ -97,6 +97,7 @@ STYLE_FILE = pathlib.Path.home() / ".local/state/m00drc/style.txt"
 # CHOP_FILE at the next bar line after BREAKS_SEQ_CC). The roller's dice still edit it unless
 # the producer locks them out. Named chops: brain/chops.json.
 CHOP_FILE = pathlib.Path.home() / ".local/state/m00drc/break-seq.json"
+PITCH_STEP = 3   # semitones per ^ or v in a chop (as voices/breaks/player.py)
 CHOPS = REPO / "brain" / "chops.json"
 BREAKS_CH, BREAKS_SEQ_CC, CHOP_SYMBOLS = 8, 25, "0123456789ABCDEF"
 STYLE_ALIASES = {"dnb": "jungle", "d&b": "jungle", "drum-and-bass": "jungle", "drum-&-bass": "jungle",
@@ -273,19 +274,41 @@ def load_styles() -> dict[str, dict]:
     return out
 
 
+CHOP_MARKS = "gr*^v"   # after a slice: ghost, reversed, one more hit (ratchet), pitch up / down
+
+
+def chop_steps(text: str) -> list[str]:
+    """A chop bar's 16 steps (slice + marks, ".", "-"), as voices/breaks/player.py parses it, or ValueError."""
+    steps: list[str] = []
+    for c in "".join(str(text).split()):
+        if c.upper() in CHOP_SYMBOLS:
+            steps.append(c.upper())
+        elif c in ".-":
+            steps.append(c)
+        elif c.lower() in CHOP_MARKS and steps and steps[-1][0] in CHOP_SYMBOLS:
+            steps[-1] += c.lower()
+        else:
+            raise ValueError(f"{text!r}: {c!r} isn't a step (0-F . -) or a mark after a slice (g r * ^ v)")
+    if len(steps) != 16:
+        raise ValueError(f"{text!r} has {len(steps)} steps, a bar is 16")
+    return steps
+
+
 def chop_bar(text: str) -> str:
-    """A chop bar as the player takes it: 16 of 0-F . - (spaces dropped), or ValueError."""
-    bar = "".join(str(text).upper().split())
-    if len(bar) != 16 or any(c not in CHOP_SYMBOLS + ".-" for c in bar):
-        raise ValueError(f"{text!r} isn't 16 of 0-F . -")
-    return bar
+    """A chop bar written the way the player takes it, or ValueError."""
+    return "".join(chop_steps(text))
 
 
 def chop_hits(bar: str, transients: str | None) -> str:
-    """What a chop bar hits on a break bar: x a slice with a hit, . one without, _ silence, - ring."""
+    """What a chop bar hits on a break bar: x a slice with a hit, . one without, _ silence, - ring;
+    a step's marks stay after it."""
     hits = f"{int(transients, 16):016b}" if transients else None
-    return "".join("_" if c == "." else "-" if c == "-" else
-                   ("x" if hits and hits[CHOP_SYMBOLS.index(c)] == "1" else "." if hits else c) for c in bar)
+    out = []
+    for step in chop_steps(bar):
+        c, marks = step[0], step[1:]
+        out.append("_" if c == "." else "-" if c == "-" else
+                   ("x" if hits[CHOP_SYMBOLS.index(c)] == "1" else ".") + marks if hits else step)
+    return "".join(out)
 
 
 def describe_control(name: str, c: dict) -> str | None:
@@ -462,9 +485,13 @@ on changes nothing you can hear by itself.
 Styles: {self._styles_text()}
 - chop: rearrange the break inside its current bar. The bar is cut into 16 slices, one per \
 16th (0-F: 0 is beat 1, 4 beat 2, 8 beat 3, C beat 4), and a chop says which slice plays on each \
-16th: "." is silence, "-" lets the slice before ring on. target sequence, value your own: 1 to 4 \
-bars of 16 symbols split by | (0123456789ABCCCC = straight with a stutter on the last beat; \
-0123456789ABCDEF|0123456789AB.... = a gap every other bar); or target a named chop below. The \
+16th: "." is silence, "-" lets the slice before ring on. Marks after a slice change how it \
+plays: g ghost (quiet), r reversed, * one more hit inside the 16th (a ratchet: 4* two, 4*** \
+four), ^ / v pitch up / down {PITCH_STEP} semitones each. target sequence, value your own: 1 to 4 \
+bars of 16 steps split by | (0123456789ABCCCC = straight with a stutter on the last beat; \
+0123456789ABCDEF|0123456789AB.... = a gap every other bar; 0123 4567 89AB C*D**E***F^^ = a \
+ratchet roll rising into the next bar; 0123g4567g89ABg CDEFg = ghosted 16ths before each beat; \
+spaces don't count); or target a named chop below. The \
 roller's dice keep editing your chop (stutters, swaps, echoes on chord changes): value lock \
 (with a named chop, or target lock) plays it exactly as written, target unlock lets the dice \
 back in, target straight hands the break back to the dice. It starts at the next bar line \
@@ -1428,7 +1455,7 @@ under, shown with the mixer. A limiter protects the speakers.{self._style_card()
             try:
                 bars = [chop_bar(x) for x in parts]
             except ValueError as e:
-                return f"chop sequence: {e}; a bar is 16 symbols of 0-F . -, bars split by |"
+                return f"chop sequence: {e}; a bar is 16 steps (0-F with marks g r * ^ v, . or -), bars split by |"
             if not 1 <= len(bars) <= 4:
                 return f"chop sequence {value!r}: 1 to 4 bars, split by |"
             c = {"name": "own", "bars": bars, "dice": "lock" not in v}

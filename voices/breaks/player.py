@@ -37,9 +37,13 @@ What plays comes from m00Drc's roller, on MIDI ch8 (BREAKS_CHANNEL):
   * CC SEQ_CC: the producer's chop, read from SEQ_FILE at the next bar line:
     {"bars": ["0123456789ABCDEF", ...], "dice": true}, 1-4 bars that loop. Each
     bar is 16 symbols, one per 16th: 0-F plays that slice of the break's
-    current bar, "." is silence, "-" lets the slice before ring on. That's the
-    base order; with "dice" true the six lines above still edit it, with false
-    it plays as written. No file: straight 0-F, dice on (as before).
+    current bar, "." is silence, "-" lets the slice before ring on. A slice
+    can carry marks after it: g ghost (quieter), r reversed, * one more hit
+    in the 16th (a ratchet, up to 4: "4***"), ^ / v pitch up / down
+    PITCH_STEP semitones each (to an octave). "0123 4567 89AB C*D**E^F^^" is
+    16 steps. That's the base order; with "dice" true the six lines above
+    still edit it, with false it plays as written. No file: straight 0-F,
+    dice on (as before).
 
     uv run breaks.py                    # run (the m00dr-breaks user service does this)
     uv run breaks.py --demo x.wav [N] [SEQ]   # render 4 bars of break N, re-chopped, for listening
@@ -47,6 +51,7 @@ What plays comes from m00Drc's roller, on MIDI ch8 (BREAKS_CHANNEL):
 """
 import fcntl, json, random, subprocess, sys, threading
 from pathlib import Path
+from typing import NamedTuple
 import numpy as np, soundfile as sf
 
 SR, BLOCK = 48000, 256
@@ -58,23 +63,54 @@ CHOP_LINES_CC, CHOP_CHANGING_CC = 20, 21
 SYNC_CC = 24                              # "a bar starts now": starts a stopped break
 SEQ_CC = 25                               # "read SEQ_FILE at the next bar line"
 SEQ_FILE = Path.home() / ".local/state/m00drc/break-seq.json"
-SYMBOLS, REST, RING = "0123456789ABCDEF", -1, -2
-STRAIGHT = list(range(16))
+SYMBOLS = "0123456789ABCDEF"
+GHOST, PITCH_STEP, MAX_HITS, MAX_SEMIS = 0.35, 3, 4, 12   # a ghost's gain; pitch marks in semitones
+
+
+class Step(NamedTuple):
+    """One 16th of a chop: the slice (or REST/RING) and its marks."""
+    slice: int
+    ghost: bool = False
+    rev: bool = False
+    hits: int = 1          # a ratchet: the slice retriggered this many times in the 16th
+    semis: int = 0
+
+    def text(self) -> str:
+        if self.slice < 0:
+            return ".-"[self.slice == RING.slice]
+        return (SYMBOLS[self.slice] + "g" * self.ghost + "r" * self.rev + "*" * (self.hits - 1)
+                + ("^" * (self.semis // PITCH_STEP) if self.semis > 0 else "v" * (-self.semis // PITCH_STEP)))
+
+
+REST, RING = Step(-1), Step(-2)
+STRAIGHT = [Step(i) for i in range(16)]
 CHOP_STEPS = (2, 4, 6, 10, 12, 14)        # the 16th each line's pair starts on, bottom line first
 CLOCKS_PER_16TH = 6                       # MIDI Beat Clock: 24 per beat
 RATE_LIMITS = (0.75, 1.33)                # how far a slice is sped up/slowed to fit the 16th
 FADE = 96                                 # samples (2 ms) faded at each slice's ends: no clicks
 
 
-def parse_bar(text: str) -> list[int]:
-    """16 symbols (spaces ignored): a slice 0-F, "." silence (REST), "-" ring on (RING)."""
-    bar = "".join(str(text).upper().split())
-    if len(bar) != 16 or any(c not in SYMBOLS + ".-" for c in bar):
-        raise ValueError(f"{text!r}: a bar is 16 of 0-F . -")
-    return [SYMBOLS.index(c) if c in SYMBOLS else REST if c == "." else RING for c in bar]
+def parse_bar(text: str) -> list[Step]:
+    """16 steps (spaces ignored): a slice 0-F with marks (g r * ^ v), "." silence, "-" ring on."""
+    steps: list[Step] = []
+    for c in "".join(str(text).split()):
+        if c.upper() in SYMBOLS:
+            steps.append(Step(SYMBOLS.index(c.upper())))
+        elif c in ".-":
+            steps.append(REST if c == "." else RING)
+        elif c.lower() in "gr*^v" and steps and steps[-1].slice >= 0:
+            s, m = steps[-1], c.lower()
+            steps[-1] = (s._replace(ghost=True) if m == "g" else s._replace(rev=True) if m == "r" else
+                         s._replace(hits=min(s.hits + 1, MAX_HITS)) if m == "*" else
+                         s._replace(semis=max(-MAX_SEMIS, min(MAX_SEMIS, s.semis + (PITCH_STEP if m == "^" else -PITCH_STEP)))))
+        else:
+            raise ValueError(f"{text!r}: {c!r} isn't a step (0-F . -) or a mark after a slice (g r * ^ v)")
+    if len(steps) != 16:
+        raise ValueError(f"{text!r}: {len(steps)} steps, a bar is 16")
+    return steps
 
 
-def read_seq(path: Path = SEQ_FILE) -> tuple[list[list[int]], bool]:
+def read_seq(path: Path = SEQ_FILE) -> tuple[list[list[Step]], bool]:
     """The producer's base bars and whether the dice still edit them; straight and on without it."""
     try:
         data = json.loads(path.read_text())
@@ -84,7 +120,7 @@ def read_seq(path: Path = SEQ_FILE) -> tuple[list[list[int]], bool]:
         return [STRAIGHT], True
 
 
-def chop(lines: int, changing: int, base: list[int] = STRAIGHT) -> list[int]:
+def chop(lines: int, changing: int, base: list[Step] = STRAIGHT) -> list[Step]:
     """The order the bar's 16 slices play in: the base edited by six lines (bit i = line i)."""
     order = list(base)
     for line, t in enumerate(CHOP_STEPS):
@@ -119,7 +155,7 @@ class Breaks:
         self.count = None                 # clock pulses since Start; None while stopped
         self.pulse_times: list[float] = []
         self.sixteenth = SR * 0.125       # output samples per 16th, from the clock (120 bpm until known)
-        self.voices = []                  # [audio, position, rate, end, fade-out countdown or None]
+        self.voices = []                  # [audio, position, rate, end, fade-out countdown or None, gain, delay]
         self.now = 0                      # output samples rendered
         self.buf = np.zeros((BLOCK, 2), dtype="<f4")
 
@@ -200,32 +236,47 @@ class Breaks:
         if step % 16 == 0 and self.pending_seq is not None:
             (self.bases, self.dice), self.pending_seq = self.pending_seq, None
             self.orders = self._orders()
-            print(f"chop: {' | '.join(''.join(SYMBOLS[s] if s >= 0 else '.-'[s == RING] for s in b) for b in self.bases)}"
+            print(f"chop: {' | '.join(''.join(s.text() for s in b) for b in self.bases)}"
                   f", dice {'on' if self.dice else 'off'}", flush=True)
         audio, bars, _ = self.breaks[self.current]
         length = len(audio) / (bars * 16)  # source samples per slice
         bar = step // 16 % bars
-        slice_ = self.orders[step // 16 % len(self.orders)][step % 16]
-        if slice_ == RING:                 # the slice before plays on through this 16th
+        s = self.orders[step // 16 % len(self.orders)][step % 16]
+        if s.slice == RING.slice:          # the slice before plays on through this 16th
             live = [v for v in self.voices if v[4] is None]
             if live and live[-1][0] is audio:
                 live[-1][3] = min(live[-1][3] + length, len(audio) - 1)
             return
         for voice in self.voices:          # the last slice fades out (under this one, or into silence)
             voice[4] = voice[4] if voice[4] is not None else FADE
-        if slice_ == REST:
+        if s.slice == REST.slice:
             return
-        start = (bar * 16 + slice_) * length
-        rate = min(max(length / self.sixteenth, RATE_LIMITS[0]), RATE_LIMITS[1])
-        self.voices.append([audio, start, rate, start + length, None])
+        start = (bar * 16 + s.slice) * length
+        src = audio
+        if s.rev:                          # a reversed copy of the slice, played forward
+            src = audio[int(start):int(start + length)][::-1].copy()
+            start = 0
+        rate = min(max(length / self.sixteenth, RATE_LIMITS[0]), RATE_LIMITS[1]) * 2 ** (s.semis / 12)
+        gain = GHOST if s.ghost else 1.0
+        # A ratchet: the slice's opening, hits times, evenly through the 16th.
+        part = length / s.hits
+        for k in range(s.hits):
+            self.voices.append([src, start, rate, min(start + part, len(src) - 1), None, gain,
+                                int(k * self.sixteenth / s.hits)])
 
     def render(self):
         with self.lock:
             out = np.zeros((BLOCK, 2), dtype=np.float32)
             keep = []
             for voice in self.voices:
-                audio, pos, rate, end, fading = voice
-                n = BLOCK if fading is None else min(BLOCK, fading)
+                audio, pos, rate, end, fading, level, delay = voice
+                if delay >= BLOCK:             # a ratchet hit still to come
+                    voice[6] = delay - BLOCK
+                    keep.append(voice)
+                    continue
+                voice[6] = 0
+                room = BLOCK - delay
+                n = room if fading is None else min(room, fading)
                 idx = pos + np.arange(n) * rate
                 n = int(np.searchsorted(idx, end))            # stop at the slice's end
                 if n > 0:
@@ -237,11 +288,11 @@ class Breaks:
                     gain = np.clip(left / FADE, 0, 1)
                     if fading is not None:
                         gain = np.minimum(gain, (fading - np.arange(n)) / FADE)
-                    out[:n] += chunk * gain[:, None]
+                    out[delay:delay + n] += chunk * (gain * level)[:, None]
                 voice[1] = pos + n * rate
                 if fading is not None:
                     voice[4] = fading - n
-                if n == BLOCK and (fading is None or voice[4] > 0):
+                if n == room and (fading is None or voice[4] > 0):
                     keep.append(voice)
             self.voices = keep
             self.now += BLOCK
@@ -282,7 +333,7 @@ def demo(path, number=0, seq=None):
     for bar in range(4):
         if bar:
             b.control(CHOP_LINES_CC, rng.getrandbits(6)); b.control(CHOP_CHANGING_CC, rng.getrandbits(6))
-            print(f"bar {bar + 1} orders {b.orders}")
+            print(f"bar {bar + 1}: {' | '.join(''.join(x.text() for x in o) for o in b.orders)}")
         for _ in range(int(2 * SR / BLOCK)):      # a bar at 120 bpm is 2 s
             while next_pulse < b.now + BLOCK:
                 b.clock(); next_pulse += pulse
