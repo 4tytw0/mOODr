@@ -12,18 +12,22 @@
     --bg: #17131a; --panel: #231d27; --control: #2f2734; --line: #3d3342;
     --text: #eee6f0; --muted: #9a8c9f; --accent: #b04db4; --accent-text: #fff;
     --play: #3fa66a; --stop: #c2454b; --slide: #e0a33c;
+    /* Sizes follow the visible height, so everything fits without scrolling: full size
+       on a tall screen, down to finger-sized minimums under Safari's toolbars. */
+    --h: clamp(38px, 6.4dvh, 52px); --gap: clamp(5px, 1.1dvh, 10px); --cell: clamp(28px, 5.2dvh, 44px);
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
     font: 16px/1.25 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
-    -webkit-user-select: none; user-select: none; overscroll-behavior: none; }
-  main { display: flex; flex-direction: column; gap: 10px; min-height: 100%;
+    -webkit-user-select: none; user-select: none; overscroll-behavior: none; overflow: hidden; }
+  /* Exactly the visible viewport (dvh tracks Safari's toolbars; 100% is the fallback). */
+  main { display: flex; flex-direction: column; gap: var(--gap); height: 100%; height: 100dvh;
     padding: max(12px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
              max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
-  .row { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
+  .row { flex: none; display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
   .grow { flex: 1 1 0; }
   select, button, input[type=text], .field {
-    min-height: 52px; border-radius: 10px; border: 1px solid var(--line);
+    min-height: var(--h); border-radius: 10px; border: 1px solid var(--line);
     background: var(--control); color: var(--text); font: inherit; font-size: 18px; }
   select { padding: 0 12px; -webkit-appearance: none; appearance: none; min-width: 84px; }
   button { padding: 0 16px; font-weight: 600; touch-action: manipulation; }
@@ -31,19 +35,19 @@
   button.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
   :disabled { opacity: .4; }
   .dim { opacity: .45; }
-  #play { background: var(--play); border-color: var(--play); font-size: 22px; min-height: 64px; }
+  #play { background: var(--play); border-color: var(--play); font-size: 22px; min-height: calc(var(--h) * 1.2); }
   #play.on { box-shadow: 0 0 0 3px #fff inset; }
-  #stop { background: var(--stop); border-color: var(--stop); font-size: 22px; min-height: 64px; }
+  #stop { background: var(--stop); border-color: var(--stop); font-size: 22px; min-height: calc(var(--h) * 1.2); }
   #roll { min-width: 64px; }
   #reading { flex: 1 1 260px; align-self: center; color: var(--muted); font-size: 14px; }
   #reading b, #reading span { color: var(--text); }
   .field { display: flex; align-items: center; gap: 10px; padding: 0 12px; }
   .field label { color: var(--muted); font-size: 14px; }
   input[type=text] { width: 80px; text-align: center; }
-  input[type=range] { flex: 1; min-width: 120px; accent-color: var(--accent); height: 40px; }
-  .stepper button { min-height: 40px; min-width: 44px; padding: 0; }
-  #acidLane { display: grid; grid-template-columns: repeat(16, 1fr); gap: 4px; }
-  .cell { height: 44px; border-radius: 6px; background: var(--panel); display: grid;
+  input[type=range] { flex: 1; min-width: 120px; accent-color: var(--accent); height: calc(var(--h) * .75); }
+  .stepper button { min-height: calc(var(--h) * .75); min-width: 44px; padding: 0; }
+  #acidLane { flex: none; display: grid; grid-template-columns: repeat(16, 1fr); gap: 4px; }
+  .cell { height: var(--cell); border-radius: 6px; background: var(--panel); display: grid;
     place-items: center; font-size: 14px; font-weight: 600; position: relative; }
   .cell.down { background: var(--control); }
   .cell.rest { color: var(--muted); font-weight: 400; }
@@ -52,7 +56,7 @@
     height: 3px; border-radius: 2px; background: var(--slide); }
   .cell.playing { outline: 3px solid #fff; outline-offset: -3px; }
   #pads { flex: 1 1 auto; display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px;
-    min-height: 150px; }
+    min-height: 0; }
   .pad { border-radius: 14px; border: 1px solid var(--line); background: var(--panel);
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
     touch-action: none; }
