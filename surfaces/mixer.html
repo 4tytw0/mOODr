@@ -22,6 +22,10 @@
            border:1px solid var(--line); border-radius:8px; min-width:0; }
   .db, .drv, .sc, .ch, .name { white-space:nowrap; max-width:100%; overflow:hidden; text-overflow:ellipsis;
                                font-variant-numeric:tabular-nums; }
+  .cut { width:100%; min-height:36px; padding:0; font:inherit; font-size:12px; letter-spacing:.08em; cursor:pointer;
+        border:1px solid var(--ok); border-radius:4px; background:var(--ok); color:var(--bg); touch-action:manipulation; }
+  .strip.muted .cut { background:transparent; border-color:var(--line); color:var(--dim); }
+  .strip.muted .tracks { opacity:.35; }
   .strip.hot { border-color:var(--accent); }
   .name { font-size:13px; letter-spacing:.12em; text-transform:uppercase; }
   .ch { font-size:11px; color:var(--dim); }
@@ -70,7 +74,8 @@
   .fit main { min-height:100%; display:flex; flex-direction:column; gap:8px; }
   .fit #sidechain { gap:0; font-size:12px; }
   .fit #strips { flex:1 0 auto; grid-template-columns:repeat(auto-fit, minmax(0, 1fr)); gap:6px; }
-  .fit .strip { grid-template-rows:auto auto minmax(70px, 1fr) auto auto auto; gap:2px; padding:6px 3px; }
+  .fit .cut { min-height:28px; font-size:11px; }
+  .fit .strip { grid-template-rows:auto auto auto minmax(70px, 1fr) auto auto auto; gap:2px; padding:6px 3px; }
   .fit .name { font-size:12px; letter-spacing:.04em; }
   .fit .ch, .fit .db, .fit .drv, .fit .sc { font-size:10px; letter-spacing:0; }
   .fit .tracks { height:auto; }
@@ -102,6 +107,7 @@ function build(s, knee) {
   const el = document.createElement('div');
   el.className = 'strip';
   el.innerHTML = `<div class="name">${s.name}</div><div class="ch">F${s.number}·CH${s.channel}</div>
+    <button class="cut" aria-pressed="true">ON</button>
     <div class="tracks">
       <div class="fader"><div class="zone" style="height:${(1 - knee) * 100}%"></div>
         <div class="fill"></div><div class="knee" style="bottom:${knee * 100}%"></div></div>
@@ -112,7 +118,12 @@ function build(s, knee) {
   const v = strips[s.name] = { el, fader: el.querySelector('.fader'), fill: el.querySelector('.fill'),
                                meter: el.querySelector('.meter i'), db: el.querySelector('.db'),
                                drv: el.querySelector('.drv'), sc: el.querySelector('.sc'),
+                               on: el.querySelector('.cut'), muted: false, mutedAt: 0,
                                level: 0, held: false, knee };
+  v.on.onclick = () => {
+    v.mutedAt = Date.now(); showMute(v, !v.muted);
+    fetch('/mixer/control', { method: 'POST', body: JSON.stringify({ strip: s.name, mute: v.muted }) });
+  };
   draggable(s.name, v);
   return v;
 }
@@ -156,10 +167,18 @@ function show(v, x) {
   v.drv.textContent = d > 0 ? `DRIVE ${Math.round(d * 100)}%` : '';
 }
 
+function showMute(v, muted) {
+  v.muted = muted;
+  v.el.classList.toggle('muted', muted);
+  v.on.textContent = muted ? 'OFF' : 'ON';
+  v.on.setAttribute('aria-pressed', String(!muted));
+}
+
 function render(state) {
   for (const s of state.strips) {
     const v = strips[s.name] || build(s, state.knee);
     if (!v.held) show(v, s.fader);
+    if (Date.now() - v.mutedAt > 500) showMute(v, !!s.muted);   // a tap wins over a poll already under way
     // How far the sidechain pulled this strip down in the last 100 ms.
     if (s.duck !== null && s.duck !== undefined) {
       const db = 20 * Math.log10(Math.max(s.duck, 1e-4));

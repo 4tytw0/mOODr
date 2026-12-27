@@ -9,7 +9,7 @@ POST /webrtc/offer -> a WebRTC offer (JSON {sdp, type}), forwarded to webrtc.py
 GET /mixer        -> the mixer page (mixer.html): fader positions, drive, meters
 GET /mixer/state  -> mixer.py's live state as JSON (503 if it isn't running)
 POST /mixer/control -> a JSON fader move, forwarded to mixer.py's UDP control
-                       input ({"strip": name, "fader": 0..1} or {"cc": [status, cc, value]})
+                       input ({"strip": name, "fader": 0..1}, {"strip": name, "mute": bool} or {"cc": [status, cc, value]})
 GET /rig          -> the rig's state as JSON: on, roller, model loaded, who's here,
                      and whether this client may switch it
 POST /rig         -> {"on": true|false}: starts the m00Dr side of the rig (synths,
@@ -227,6 +227,8 @@ def audible_now(toggles: dict) -> str:
         strip = strips.get(part)
         if toggle and toggles.get(toggle) is False:
             out.append(f"{part} SILENT (switched off in m00Dr)")
+        elif strip is not None and strip.get("muted"):
+            out.append(f"{part} SILENT (muted by the human)")
         elif strip is not None and strip.get("fader", 1) <= 0.01:
             out.append(f"{part} SILENT (fader at 0)")
         elif strip is not None:

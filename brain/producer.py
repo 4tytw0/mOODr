@@ -624,6 +624,8 @@ under, shown with the mixer. A limiter protects the speakers.{self._style_card()
             strip = strips.get(part)
             if toggle and toggles.get(toggle) is False:
                 out[part] = f"SILENT (switched off in m00Dr: set {toggle} = true to hear it)"
+            elif strip is not None and strip.get("muted"):
+                out[part] = "SILENT (muted by the human)"
             elif strip is not None and strip.get("fader", 1) <= 0.01:
                 out[part] = "SILENT (its fader is at 0)"
             elif strip is not None:

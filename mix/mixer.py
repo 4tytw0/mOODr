@@ -23,7 +23,9 @@ Faders also move over UDP on CONTROL (localhost; server.py forwards the
 JSON object per datagram: {"cc": [status, cc, value]} like a MIDI CC, or
 {"strip": name, "fader": 0..1}. A move without "by" is a hand (the controller,
 the /mixer page) and sets the strip's ceiling; one with "by" (m00Drc's arranger
-or producer) is held at or under that ceiling. Below KNEE the
+or producer) is held at or under that ceiling. {"strip": name, "mute": true|false}
+cuts a strip or brings it back without touching its fader, so a machine's fader
+move can't undo it; mutes survive restarts too. Below KNEE the
 fader is plain volume, reaching unity at KNEE; above it the strip blends into
 an asymmetric tanh fuzz that gets harder the higher the fader goes.
 
@@ -102,6 +104,7 @@ class Strip:
         self.name, self.channel, self.number = name, channel, number
         self.ins = [client.inports.register(f"{name}_{s}") for s in "LR"]
         self.fader = fader                       # target, set from MIDI
+        self.muted = False                       # cut, whatever the fader does
         self.ceiling = None                      # the last hand position: machine moves stay under it
         self.g, self.d = gain(fader), drive(fader)   # values reached at the end of the last block
         self.zi = np.zeros((2, 1))
@@ -109,7 +112,7 @@ class Strip:
 
     def process(self, n):
         """This block's output, after fader and drive (ducking comes later)."""
-        g1, d1 = gain(self.fader), drive(self.fader)
+        g1, d1 = 0.0 if self.muted else gain(self.fader), drive(self.fader)
         g = np.linspace(self.g, g1, n, dtype=np.float32)   # ramp per block: no zipper noise
         d = np.linspace(self.d, d1, n, dtype=np.float32)
         x = np.stack([p.get_array() for p in self.ins])
@@ -242,6 +245,10 @@ def main():
     client = jack.Client("m800Dr-Mixer", no_start_server=True)
     saved = load_faders()
     strips = [Strip(client, n, ch, f, saved.get(n, KNEE)) for n, ch, f in STRIPS]
+    for s in strips:
+        s.muted = s.name in saved.get("_muted", [])
+        if s.muted:
+            s.g = 0.0
     sidechain = Sidechain(client.samplerate, saved.get("_sidechain", SIDECHAIN_DEFAULT))
     key = next(s for s in strips if s.name == SIDECHAIN_KEY)
     ducked = [s for s in strips if s.name in SIDECHAIN_DUCKED]
@@ -289,6 +296,9 @@ def main():
                     sidechain.amount = min(max(float(msg["sidechain"]), 0.0), 1.0)
                 elif msg.get("strip") in by_name:
                     strip = by_name[msg["strip"]]
+                    if "mute" in msg:
+                        strip.muted = msg["mute"] is True
+                        continue
                     level = min(max(float(msg["fader"]), 0.0), 1.0)
                     if msg.get("by"):    # m00Drc's arranger or producer: under the hand's ceiling
                         strip.fader = level if strip.ceiling is None else min(level, strip.ceiling)
@@ -328,7 +338,11 @@ def main():
     with client:
         print(f"m800Dr-Mixer up: {client.samplerate} Hz, strips "
               + ", ".join(f"{s.name}=ch{s.channel}/f{s.number}" for s in strips), flush=True)
-        saved_at = {s.name: s.fader for s in strips} | {"_sidechain": sidechain.amount}
+        def to_save():
+            return ({s.name: s.fader for s in strips}
+                    | {"_sidechain": sidechain.amount, "_muted": [s.name for s in strips if s.muted]})
+
+        saved_at = to_save()
         while True:
             time.sleep(0.1)
             duck, sidechain.min_gain = sidechain.min_gain, 1.0
@@ -342,12 +356,12 @@ def main():
             for s in strips:
                 peak, s.peak = s.peak, 0.0
                 state["strips"].append({"name": s.name, "channel": s.channel, "number": s.number,
-                                        "fader": s.fader, "ceiling": s.ceiling,
+                                        "fader": s.fader, "ceiling": s.ceiling, "muted": s.muted,
                                         "gain": gain(s.fader), "drive": drive(s.fader),
                                         "peak": peak,
                                         "duck": duck if s in ducked else None})
             write_json(LIVE, state)
-            faders = {s.name: s.fader for s in strips} | {"_sidechain": sidechain.amount}
+            faders = to_save()
             if faders != saved_at:
                 write_json(SAVED, faders)
                 saved_at = faders
