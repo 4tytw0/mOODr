@@ -26,6 +26,9 @@
         border:1px solid var(--ok); border-radius:4px; background:var(--ok); color:var(--bg); touch-action:manipulation; }
   .strip.muted .cut { background:transparent; border-color:var(--line); color:var(--dim); }
   .strip.muted .tracks { opacity:.35; }
+  #circuit { font:inherit; font-size:13px; min-height:40px; border:1px solid var(--line); border-radius:4px;
+             background:transparent; color:var(--fg); cursor:pointer; }
+  #circuit.live { border-color:var(--ok); color:var(--ok); }
   .strip.hot { border-color:var(--accent); }
   .name { font-size:13px; letter-spacing:.12em; text-transform:uppercase; }
   .ch { font-size:11px; color:var(--dim); }
@@ -87,6 +90,7 @@
   <h1>MIXER <span>●</span> FADERS <a class="nav" href="/">← AUDIO SERVER</a></h1>
   <label id="sidechain">Sidechain: drums duck chords, bass, arp, acid, fx <b id="scv"></b>
     <input id="sc" type="range" min="0" max="100" value="60"></label>
+  <button id="circuit" hidden></button>
   <div id="strips"></div>
   <div id="status">Connecting…</div>
 </main>
@@ -117,7 +121,7 @@ function build(s, knee) {
   $('strips').append(el);
   const v = strips[s.name] = { el, fader: el.querySelector('.fader'), fill: el.querySelector('.fill'),
                                meter: el.querySelector('.meter i'), db: el.querySelector('.db'),
-                               drv: el.querySelector('.drv'), sc: el.querySelector('.sc'),
+                               drv: el.querySelector('.drv'), sc: el.querySelector('.sc'), ch: el.querySelector('.ch'),
                                on: el.querySelector('.cut'), muted: false, mutedAt: 0,
                                level: 0, held: false, knee };
   v.on.onclick = () => {
@@ -175,9 +179,12 @@ function showMute(v, muted) {
 }
 
 function render(state) {
+  circuitMap = Object.fromEntries((state.circuit || []).map(([ch, cc, name]) => [`${ch} ${cc}`, name]));
   for (const s of state.strips) {
     const v = strips[s.name] || build(s, state.knee);
     if (!v.held) show(v, s.fader);
+    const knob = circuitLive ? (state.circuit || []).findIndex(c => c[2] === s.name) + 1 : 0;
+    v.ch.textContent = knob ? `KNOB ${knob}` : `F${s.number}·CH${s.channel}`;   // the Circuit's Mixer knob
     if (Date.now() - v.mutedAt > 500) showMute(v, !!s.muted);   // a tap wins over a poll already under way
     // How far the sidechain pulled this strip down in the last 100 ms.
     if (s.duck !== null && s.duck !== undefined) {
@@ -211,6 +218,74 @@ $('sc').addEventListener('input', () => {
   clearTimeout(scTimer);
   scTimer = setTimeout(() => fetch('/mixer/control', { method: 'POST', body: JSON.stringify({ sidechain: x }) }), 30);
 });
+
+// A Circuit Tracks plugged into this device: its Mixer level knobs (the list is
+// mixer.py's CIRCUIT_LEVELS) move the strips, 0 cutting them, its Play button plays m00Dr
+// and its clock sets the tempo. Web MIDI only exists
+// on https or localhost, so elsewhere the button stays hidden.
+let circuitMap = {}, circuitLive = false, midi = null;
+const circuitSend = {};   // "ch cc" -> {last, timer, data}: the latest value, at most every 30 ms
+// The Circuit's Play button starts and stops m00Dr.
+async function transport(play) {
+  const label = play ? 'PLAY' : 'STOP';
+  $('circuit').textContent = `CIRCUIT ● ${label}`;
+  try {
+    const r = await fetch('/transport', { method: 'POST', body: JSON.stringify({ play }) });
+    if (!r.ok) $('circuit').textContent = `CIRCUIT ● ${label}: ${r.status === 503 ? "m00Dr isn't running" : 'refused'}`;
+  } catch { $('circuit').textContent = `CIRCUIT ● ${label}: audio server unreachable`; }
+}
+// m00Dr follows the Circuit's tempo: 24 clocks a beat, timed over two beats. The
+// Circuit's own tempos are whole numbers, so a reading next to one is that one.
+// Sent when it changes, and every 5 s so m00Dr stays on it.
+let clocks = [], tempo = 0, tempoSent = 0, tempoAt = 0;
+function onClock(t) {
+  if (clocks.length && t - clocks[clocks.length - 1] > 250) clocks = [];   // the clock paused
+  clocks.push(t);
+  if (clocks.length < 49) return;
+  const raw = 60000 * 2 / (t - clocks[0]);
+  clocks = [t];
+  const near = Math.round(raw), bpm = Math.abs(raw - near) < 0.3 ? near : Math.round(raw * 10) / 10;
+  const steady = bpm === tempo;   // two readings that agree, so a turning knob or a hiccup isn't sent
+  tempo = bpm;
+  if (!steady || bpm < 20 || bpm > 300 || (bpm === tempoSent && Date.now() - tempoAt < 5000)) return;
+  if (bpm !== tempoSent) $('circuit').textContent = `CIRCUIT ● ${bpm} BPM`;
+  tempoSent = bpm; tempoAt = Date.now();
+  fetch('/transport', { method: 'POST', body: JSON.stringify({ bpm }) }).catch(() => {});
+}
+function onCircuit(e) {
+  const [status, cc, value] = e.data;
+  if (status === 0xF8) return onClock(e.timeStamp);
+  if (status === 0xFA || status === 0xFB) return transport(true);    // Start, Continue
+  if (status === 0xFC) return transport(false);                      // Stop
+  if ((status & 0xF0) !== 0xB0) return;
+  const id = `${(status & 0x0F) + 1} ${cc}`, name = circuitMap[id];
+  if (!name) return;
+  if (strips[name]) show(strips[name], value / 127);
+  $('circuit').textContent = `CIRCUIT ● ${name} ${value ? Math.round(value / 1.27) + '%' : 'CUT'}`;
+  const q = circuitSend[id] ??= { last: 0, timer: null };
+  q.data = [status, cc, value];
+  if (!q.timer) q.timer = setTimeout(() => {
+    q.timer = null; q.last = Date.now();
+    fetch('/mixer/control', { method: 'POST', body: JSON.stringify({ cc: q.data }) }).catch(() => {});
+  }, Math.max(0, 30 - (Date.now() - q.last)));
+}
+function wireCircuit() {
+  const inputs = [...midi.inputs.values()].filter(i => /circuit/i.test(i.name) && i.state !== 'disconnected');
+  for (const i of inputs) i.onmidimessage = onCircuit;
+  $('circuit').classList.toggle('live', inputs.length > 0);
+  circuitLive = inputs.length > 0;
+  $('circuit').textContent = inputs.length ? 'CIRCUIT ● connected: Play, tempo, Mixer level knobs' : 'CIRCUIT ○ not plugged in';
+}
+async function connectCircuit() {
+  if (midi) return wireCircuit();
+  try { midi = await navigator.requestMIDIAccess(); midi.onstatechange = wireCircuit; wireCircuit(); }
+  catch { $('circuit').textContent = 'CIRCUIT ○ MIDI not allowed in this browser'; }
+}
+if (navigator.requestMIDIAccess) {
+  $('circuit').hidden = false; $('circuit').textContent = 'CIRCUIT ○ tap to connect';
+  $('circuit').onclick = connectCircuit;
+  navigator.permissions?.query({ name: 'midi' }).then(p => { if (p.state === 'granted') connectCircuit(); }).catch(() => {});
+}
 
 async function poll() {
   try {

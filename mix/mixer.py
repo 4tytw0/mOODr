@@ -16,7 +16,11 @@ drums 4, acid 5) and a fader number, the same as the channel except for the
 drums, which sit on fader 7 (column 7 of the controller, knobs included), and
 breaks.py's breaks on channel and fader 8, and fx.py's risers and atmospheres on channel 10, fader 4. A strip moves on CC FADER_CC on its channel,
 or on CC FADER_CCS[fader-1] on any channel: the Novation Launch Control XL's
-factory templates send faders 1-8 as CC 77-84.
+factory templates send faders 1-8 as CC 77-84. A Novation Circuit Tracks' Mixer
+level knobs move strips too (CIRCUIT_LEVELS): 0 cuts the part. Its mute buttons
+send no MIDI. The /mixer page forwards them from a Circuit plugged into the
+phone or computer the page is open on (Web MIDI), and only them: its other CCs
+overlap the Launch Control XL's.
 
 Faders also move over UDP on CONTROL (localhost; server.py forwards the
 /mixer page's drags and tools/midi_bridge.py's controller on the Mac), one
@@ -61,6 +65,10 @@ STRIPS = [  # (name, MIDI channel, fader)
     ("chords", 1, 1), ("bass", 2, 2), ("arp", 3, 3), ("fx", 10, 4), ("acid", 5, 5), ("drums", 4, 7), ("breaks", 8, 8)]
 FADER_CC = 7          # CC 7 = channel volume
 FADER_CCS = list(range(77, 85))   # Launch Control XL faders 1-8, on its template's channel
+# Circuit Tracks Mixer level knobs 1-7, (channel, CC) -> strip, in the page's left-to-right
+# order: Synth 1-2, Audio 1-2 (the MIDI tracks' knobs), Drums 1-3. Knob 8 (Drum 4, ch10 CC53) is free.
+CIRCUIT_LEVELS = {(16, 12): "chords", (16, 14): "bass", (16, 13): "arp", (16, 15): "fx",
+                  (10, 12): "acid", (10, 23): "drums", (10, 45): "breaks"}
 KNEE = 0.8            # fader position of unity gain; above it the strip distorts
 DRIVE_MAX = 16.0      # tanh pre-gain at the top of the fader
 FUZZ_LEVEL = 0.45     # fuzz path level (it's dense, so it reads louder than this)
@@ -269,7 +277,9 @@ def main():
             if cc == SIDECHAIN_CC:
                 sidechain.amount = min(max(val, 0), 127) / 127
                 return True
-            if cc == FADER_CC:
+            if (ch + 1, cc) in CIRCUIT_LEVELS:
+                s = by_name[CIRCUIT_LEVELS[ch + 1, cc]]
+            elif cc == FADER_CC:
                 s = by_channel.get(ch)
             elif cc in FADER_CCS:
                 s = by_fader.get(FADER_CCS.index(cc))
@@ -346,7 +356,8 @@ def main():
         while True:
             time.sleep(0.1)
             duck, sidechain.min_gain = sidechain.min_gain, 1.0
-            state = {"knee": KNEE, "cc": FADER_CC, "last_cc": last_cc[0], "time": time.time(),
+            state = {"knee": KNEE, "cc": FADER_CC, "last_cc": last_cc[0],
+                     "circuit": [[ch, cc, name] for (ch, cc), name in CIRCUIT_LEVELS.items()], "time": time.time(),
                      "sidechain": sidechain.amount, "sidechain_cc": SIDECHAIN_CC,
                      "sidechain_key": f"kick (note {KICK_NOTE}, ch{KICK_CHANNEL + 1})",
                      "kick_lag_ms": round(sidechain.lag / client.samplerate * 1000, 1),

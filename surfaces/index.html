@@ -27,6 +27,7 @@
   h1 .tabs .nav.sel { color:var(--fg); }
   .panel { width:100%; height:0; border:0; display:block; align-self:start; }
   .panel[hidden] { display:none; }
+  #remote { height:640px; }   /* m00Dr's own page fills whatever it's given */
   h1 .nav:hover { color:var(--fg); }
   h1 .nav:disabled { opacity:.45; cursor:default; }
   h1 #rig.sel, h1 #rec.sel { color:var(--accent); }
@@ -165,6 +166,7 @@
     <button class="nav" id="rec" title="Record the mix to a WAV on the desktop">REC ○</button>
     <a class="nav" id="recfile" hidden download>↓ WAV</a>
     <button class="nav" id="tab-req" title="What the producer has asked for, who's building it, and how far they've got">REQ</button>
+    <button class="nav" id="tab-remote" title="Show or hide m00Dr's controls beside the scope (the audio keeps playing)">M00DR</button>
     <button class="nav" id="tab-acid" title="Show or hide the 303's sound controls beside the scope (the audio keeps playing)">303</button>
     <button class="nav" id="tab-mixer" title="Show or hide the mixer beside the scope (the audio keeps playing)">MIXER</button></span></h1>
   <section id="player">
@@ -203,6 +205,7 @@
   </div>
   <iframe class="panel" id="mixer" title="Mixer" hidden></iframe>
   <iframe class="panel" id="acid" title="303" hidden></iframe>
+  <iframe class="panel" id="remote" title="m00Dr" hidden></iframe>
   </div>
 </main>
 <script>
@@ -254,11 +257,14 @@ $('go').onclick = () => running ? stop() : start();
 // /mixer?embed and /acid?embed), so the audio keeps playing. Clicking the open
 // tab closes the panel. The mixer is open unless last closed; each page
 // reports its height so the panel fits it.
-const PANELS = ['mixer', 'acid'];
+// m00Dr's web remote is a tab too (its own server, :8765), so on a phone one visible page has
+// the sound, the controls and the Circuit's MIDI: Chrome freezes a silent page in the background.
+const PANELS = ['mixer', 'acid', 'remote'];
+const panelUrl = p => p === 'remote' ? `http://${location.hostname}:8765/` : `/${p}?embed`;
 function showPanel(name) {
   for (const p of PANELS) {
     const f = $(p);
-    if (p === name && !f.src) f.src = `/${p}?embed`;
+    if (p === name && !f.src) f.src = panelUrl(p);
     f.hidden = p !== name;
     $('tab-' + p).classList.toggle('sel', p === name);
   }
@@ -269,6 +275,9 @@ for (const p of PANELS) $('tab-' + p).onclick = () => showPanel($(p).hidden ? p 
 let panelPref = 'mixer';
 try { panelPref = localStorage.getItem('panel') || (localStorage.getItem('mixer') === 'closed' ? 'closed' : 'mixer'); } catch {}
 showPanel(PANELS.includes(panelPref) ? panelPref : null);
+// The mixer page also carries the Circuit Tracks' knobs (Web MIDI: https or localhost only),
+// so there it's loaded even while its panel is closed.
+if (navigator.requestMIDIAccess && !$('mixer').src) $('mixer').src = '/mixer?embed';
 // On wide windows the panel is the strip above the chat: its page fits itself to that height instead.
 const WIDE = matchMedia('(min-width: 861px)');
 function tellFit() { for (const p of PANELS) $(p).contentWindow?.postMessage({ fit: WIDE.matches }, '*'); }

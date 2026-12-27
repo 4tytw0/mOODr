@@ -10,6 +10,10 @@ GET /mixer        -> the mixer page (mixer.html): fader positions, drive, meters
 GET /mixer/state  -> mixer.py's live state as JSON (503 if it isn't running)
 POST /mixer/control -> a JSON fader move, forwarded to mixer.py's UDP control
                        input ({"strip": name, "fader": 0..1}, {"strip": name, "mute": bool} or {"cc": [status, cc, value]})
+POST /transport   -> {"play": true|false}: presses m00Dr's Play or Stop (a Circuit Tracks' Play
+                     button, from the mixer page). {"bpm": 20..300} sets its tempo (the Circuit's
+                     clock, measured by that page). This machine, NetBird peers and the home
+                     network only (as the chat); 503 if m00Dr isn't running.
 GET /rig          -> the rig's state as JSON: on, roller, model loaded, who's here,
                      and whether this client may switch it
 POST /rig         -> {"on": true|false}: starts the m00Dr side of the rig (synths,
@@ -339,17 +343,49 @@ def active(unit) -> bool:
 
 
 def m00dr_click(control) -> None:
-    """Clicks one of m00Dr's buttons ("play", "stop") over its web remote: a
-    WebSocket handshake and one masked text frame, standard library only."""
+    """Clicks one of m00Dr's buttons ("play", "stop")."""
+    m00dr_send({"op": "click", "id": control})
+
+
+def m00dr_send(message: dict) -> None:
+    """One message to m00Dr's web remote: a WebSocket handshake and one masked
+    text frame, standard library only."""
     key = base64.b64encode(os.urandom(16)).decode()
     with socket.create_connection(M00DR_REMOTE, timeout=3) as s:
         s.sendall(("GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                    f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
         if b" 101 " not in s.recv(1024).split(b"\r\n", 1)[0]:
             raise OSError("m00Dr's web remote didn't upgrade")
-        payload, mask = json.dumps({"op": "click", "id": control}).encode(), os.urandom(4)
+        payload, mask = json.dumps(message).encode(), os.urandom(4)
         s.sendall(bytes([0x81, 0x80 | len(payload)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
         time.sleep(0.3)
+
+
+transport_last = (None, 0.0)              # (play, when): several open pages all pass on one press
+
+
+def transport(play: bool) -> None:
+    """m00Dr's Play or Stop, once per press. OSError if m00Dr isn't running."""
+    global transport_last
+    with state_lock:
+        was, when = transport_last
+        if was == play and time.monotonic() - when < 0.3:
+            return
+        transport_last = (play, time.monotonic())
+    m00dr_click("play" if play else "stop")
+    print(f"transport: {'play' if play else 'stop'}", flush=True)
+
+
+tempo_last = None                         # the last tempo passed on, to log only changes
+
+
+def follow_tempo(bpm: float) -> None:
+    """Sets m00Dr's BPM. OSError if m00Dr isn't running."""
+    global tempo_last
+    m00dr_send({"op": "set", "id": "bpm", "value": bpm})
+    if bpm != tempo_last:
+        tempo_last = bpm
+        print(f"transport: {bpm:g} BPM", flush=True)
 
 
 def models_loaded() -> list[str]:
@@ -479,6 +515,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return False
         return any(ip in net for net in CHAT_NETS)
 
+    def transport_post(self):
+        if not self.may_chat():
+            self.send_error(403, "the transport is for this machine, NetBird peers and the home network")
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length)) if 0 < length <= 256 else {}
+            play, bpm = body.get("play"), body.get("bpm")
+        except (ValueError, AttributeError):
+            play = bpm = None
+        tempo = type(bpm) in (int, float) and 20 <= bpm <= 300
+        if not isinstance(play, bool) and not tempo:
+            self.send_error(400, 'expected {"play": true|false} or {"bpm": 20..300}')
+            return
+        try:
+            if tempo:
+                follow_tempo(bpm)
+            if isinstance(play, bool):
+                transport(play)
+        except OSError:
+            self.send_error(503, "m00Dr isn't running")
+            return
+        self.send_response(204)
+        self.end_headers()
+
     def chat_post(self):
         if not self.may_chat():
             self.send_error(403, "the chat is for this machine, NetBird peers and the home network")
@@ -532,6 +593,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/chat":
             self.chat_post()
+            return
+        if self.path == "/transport":
+            self.transport_post()
             return
         if self.path == "/requests":
             self.requests_post()
@@ -610,7 +674,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
 
     def log_request(self, code="-", size="-"):
-        if not self.path.endswith(("/state", "/control", "/presence", "/rig", "/record")):   # high-rate, not worth a log line
+        if not self.path.endswith(("/state", "/control", "/presence", "/rig", "/record", "/transport")):   # high-rate, not worth a log line
             super().log_request(code, size)
 
     def stream(self):
