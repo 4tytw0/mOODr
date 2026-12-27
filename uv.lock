@@ -127,8 +127,8 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "alsa-midi", marker = "sys_platform == 'linux'" },
-    { name = "pyside6" },
-    { name = "python-rtmidi" },
+    { name = "pyside6", marker = "sys_platform != 'android'" },
+    { name = "python-rtmidi", marker = "sys_platform != 'android'" },
     { name = "websockets" },
 ]
 
@@ -143,8 +143,8 @@ gui-eval = [
 [package.metadata]
 requires-dist = [
     { name = "alsa-midi", marker = "sys_platform == 'linux'", specifier = ">=1.0.4" },
-    { name = "pyside6", specifier = ">=6.11.2" },
-    { name = "python-rtmidi", specifier = ">=1.5.8" },
+    { name = "pyside6", marker = "sys_platform != 'android'", specifier = ">=6.11.2" },
+    { name = "python-rtmidi", marker = "sys_platform != 'android'", specifier = ">=1.5.8" },
     { name = "websockets", specifier = ">=17.2" },
 ]
 

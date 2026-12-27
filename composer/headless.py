@@ -1,3 +1,7 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["websockets>=13"]
+# ///
 """m00Dr without the window, for the phone. See moodr/headless.py."""
 
 import sys

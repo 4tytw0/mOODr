@@ -22,7 +22,7 @@
   function connect() {
     if (link || !input) return;
     const ws = link = new WebSocket(`ws://${location.host}/circuit`);
-    ws.onopen = () => say('● connected: Play, tempo, notes');
+    ws.onopen = () => say('● connected: Play, tempo, notes, MIDI 1 key, Knob 8 drums');
     ws.onmessage = e => JSON.parse(e.data).midi.forEach(play);
     ws.onclose = () => {
       silence();
@@ -35,9 +35,15 @@
     if (input) input.onmidimessage = null;
     input = find(midi.inputs); output = find(midi.outputs);
     if (!input) { held.clear(); say('○ not plugged in'); link?.close(); return; }
-    // Only the clock and transport: 0xF8 clock, 0xFA start, 0xFB continue, 0xFC stop.
+    // Clock and transport (0xF8..0xFC), drum morph CCs (CC 19 or Circuit Mixer Knob 8 ch10 CC 53),
+    // and key/root selection from Circuit's silent MIDI 1 track pads (ch3 note-on).
     input.onmidimessage = e => {
-      if (e.data[0] >= 0xF8 && e.data[0] <= 0xFC && link?.readyState === 1) link.send(JSON.stringify([...e.data]));
+      if (link?.readyState !== 1) return;
+      const d = e.data, s = d[0];
+      const pass = (s >= 0xF8 && s <= 0xFC)
+        || ((s & 0xF0) === 0xB0 && (d[1] === 19 || (s === 0xB9 && d[1] === 53)))
+        || (s === 0x92 && d[2] > 0);
+      if (pass) link.send(JSON.stringify([...d]));
     };
     connect();
   }

@@ -26,6 +26,7 @@ import random
 import signal
 import sys
 import threading
+import time
 from http import HTTPStatus
 from pathlib import Path
 
@@ -55,6 +56,20 @@ ARP_PATTERNS = {"Down": "down", "Up": "up", "Up-Down": "up_down", "Random": "ran
 CIRCUIT_CHANNELS = {CHORD_CHANNEL: 0, ARP_CHANNEL: 0, BASS_CHANNEL: 1, ACID_CHANNEL: 1,
                     DRUM_CHANNEL: 9}
 CIRCUIT_DRUMS = {KICK: 60, SNARE: 62, CLOSED_HAT: 64, OPEN_HAT: 65}
+# Circuit Tracks hardware controls into m00Dr: MIDI 1 (ch3, silent internally) sets
+# the next progression's key/root; Mixer knob 8 (ch10 CC 53, free) or CC 19 morphs drums.
+CIRCUIT_ROOT_CHANNEL = 2
+CIRCUIT_KNOB8_CHANNEL, CIRCUIT_KNOB8_CC = 9, 53
+DRUM_MUTATION_CC = 19
+CLOCK_PAUSE_SECONDS = 0.25
+CLOCK_MEASURE_TICKS = 48   # 2 beats at 24 PPQN
+
+DEFAULT_STATE_FILE = Path.home() / ".local/state/m00dr/headless.json"
+SAVED_CONTROLS = (
+    "key", "mode", "loop", "octave", "humanize", "chords", "bass", "stabs",
+    "arp", "arpPattern", "arpRate", "acid", "acidNoise", "acidWide",
+    "drums", "drumMutate", "bpm", "slot0", "slot1", "slot2", "slot3",
+)
 
 
 class Control:
@@ -223,8 +238,11 @@ class Composer:
     """What app.MainWindow does, minus the window. `emit` gets the Circuit's MIDI,
     possibly on the clock's thread; `soon` runs a call on the loop's thread."""
 
-    def __init__(self, emit, soon=lambda call, *args: call(*args), rng: random.Random | None = None):
+    def __init__(self, emit, soon=lambda call, *args: call(*args),
+                 rng: random.Random | None = None, state_file: Path | None = None):
         self.output = CircuitOutput(emit)
+        self._state_file = state_file
+        self._saving_paused = True
         self.master = MidiClock(self.output)
         self._input = BrowserInput()
         self.slave = MidiClockSlave(self._input)
@@ -244,6 +262,8 @@ class Composer:
         self._acid_step: int | None = None
         self._start_pending = False
         self._auto_sync = True
+        self._clocks: list[float] = []
+        self._measured_bpm: float | int | None = None
         self._previews: dict[int, list[list[int]]] = {}
 
         def engine(attr, convert=lambda v: v):
@@ -281,10 +301,41 @@ class Composer:
         }
         self.slots = [Slot(i, None) for i in range(SLOTS)]
         self.controls |= {f"slot{i}": slot for i, slot in enumerate(self.slots)}
+        for name in SAVED_CONTROLS:
+            prev = self.controls[name].changed
+            self.controls[name].changed = (lambda v, fn=prev: (fn(v) if fn else None, self._save_state()))
         self.clicks = {"play": self.play, "stop": self.stop, "roll": self.roll,
                        "randomize": self._randomize_acid,
                        "drumsRandomize": e.randomize_drum_pattern}
         self._scale_changed()
+        self._load_state()
+        self._saving_paused = False
+
+    def _load_state(self) -> None:
+        if not self._state_file:
+            return
+        try:
+            saved = json.loads(self._state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(saved, dict):
+            return
+        # Apply key and mode first so slot items match the restored scale.
+        for name in SAVED_CONTROLS:
+            if name in saved:
+                self.controls[name].set(saved[name])
+
+    def _save_state(self) -> None:
+        if not self._state_file or self._saving_paused:
+            return
+        data = {name: self.controls[name].value for name in SAVED_CONTROLS}
+        try:
+            self._state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(self._state_file)
+        except OSError:
+            pass
 
     # -- the scale and the progression ---------------------------------------
 
@@ -316,13 +367,36 @@ class Composer:
         cast = oracle.roll(self.controls["key"].value, self.controls["mode"].value,
                            [slot.value for slot in self.slots])
         self._pending_cast, self._pending_lines = True, cast.lines
-        self.controls["key"].set(cast.key)
-        self.controls["mode"].set(cast.mode)
-        for slot, degree in zip(self.slots, cast.slots):
-            slot.set(degree)
+        was_paused = self._saving_paused
+        self._saving_paused = True
+        try:
+            self.controls["key"].set(cast.key)
+            self.controls["mode"].set(cast.mode)
+            for slot, degree in zip(self.slots, cast.slots):
+                slot.set(degree)
+        finally:
+            self._saving_paused = was_paused
+        self._save_state()
         self.reading = reading_html(cast)
         if not self.engine.is_playing:
             self._land_cast()
+
+    def set_root_note(self, note: int) -> None:
+        """Sets the key/root from a MIDI note while keeping slot 1 on the tonic
+        and preserving the remaining slots' scale degrees."""
+        if not 0 <= note <= 127:
+            return
+        degrees = [0, *(slot.value for slot in self.slots[1:])]
+        was_paused = self._saving_paused
+        self._saving_paused = True
+        try:
+            self.controls["key"].set(theory.midi_int_to_note(note))
+            for slot, degree in zip(self.slots, degrees):
+                if degree < len(slot.items):
+                    slot.set(degree)
+        finally:
+            self._saving_paused = was_paused
+        self._save_state()
 
     def _land_cast(self) -> None:
         if self._pending_lines is not None:
@@ -360,12 +434,46 @@ class Composer:
         self.engine.set_clock(self.slave if external else self.master)
         self.controls["bpm"].enabled = not external
 
-    def circuit_in(self, message: list[int]) -> None:
-        """The Circuit's clock and transport. Its first clock while stopped turns
-        "Ext sync" on, once, so unticking it sticks."""
+    def _track_clock_bpm(self, now: float) -> None:
+        """Measures incoming 24-PPQN 0xF8 pulses over two beats (48 intervals) and
+        updates controls['bpm'] once two consecutive readings agree, so both the UI
+        and brain/roller.py follow the Circuit's real tempo."""
+        if self._clocks and (now <= self._clocks[-1] or now - self._clocks[-1] > CLOCK_PAUSE_SECONDS):
+            self._clocks.clear()
+        self._clocks.append(now)
+        if len(self._clocks) <= CLOCK_MEASURE_TICKS:
+            return
+        span = now - self._clocks[0]
+        self._clocks = [now]
+        if span <= 0:
+            return
+        raw = (CLOCK_MEASURE_TICKS / 24.0) * 60.0 / span
+        near = round(raw)
+        bpm = near if abs(raw - near) < 0.3 else round(raw, 1)
+        steady = bpm == self._measured_bpm
+        self._measured_bpm = bpm
+        if steady and 20 <= bpm <= 300:
+            self.controls["bpm"].set(bpm)
+
+    def circuit_in(self, message: list[int], now: float | None = None) -> None:
+        """The Circuit's clock, transport and hardware controls. Its first clock
+        while stopped turns 'Ext sync' on, once, so unticking it sticks."""
+        if not message:
+            return
         status = message[0]
+        kind, channel = status & 0xF0, status & 0x0F
+        if kind == 0xB0 and len(message) >= 3:
+            cc, val = message[1], message[2]
+            if (cc == DRUM_MUTATION_CC or (channel == CIRCUIT_KNOB8_CHANNEL and cc == CIRCUIT_KNOB8_CC)) and 0 <= val <= 127:
+                self.controls["drumMutate"].set(round(val * 100 / 127))
+            return
+        if kind == 0x90 and channel == CIRCUIT_ROOT_CHANNEL and len(message) >= 3 and message[2] > 0:
+            self.set_root_note(message[1])
+            return
         if status not in (TIMING_CLOCK, START, CONTINUE, STOP):
             return
+        if status == TIMING_CLOCK:
+            self._track_clock_bpm(time.monotonic() if now is None else now)
         sync = self.controls["sync"]
         if self._auto_sync and not self.engine.is_playing:
             self._auto_sync = False
@@ -388,6 +496,8 @@ class Composer:
         """Unplugged or the page closed: back to the internal clock, stopped if
         the Circuit was driving (nothing would ever tick again)."""
         self._auto_sync = True
+        self._clocks.clear()
+        self._measured_bpm = None
         if self.controls["sync"].value:
             self.stop()
             self.controls["sync"].set(False)
@@ -451,21 +561,48 @@ class Composer:
         }
 
 
-class Server:
-    """The page, its WebSocket, and the Circuit's (circuit.js), on one port."""
+class _UdpBridgeProtocol(asyncio.DatagramProtocol):
+    """Localhost UDP MIDI bridge hook (for an android.media.midi background service
+    when running with Chrome closed / screen off)."""
 
-    def __init__(self, port: int = PORT):
+    def __init__(self, server: "Server"):
+        self._server = server
+
+    def connection_made(self, transport) -> None:
+        self._server._udp_transport = transport
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        self._server._on_udp_datagram(data, addr)
+
+
+class Server:
+    """The page, its WebSocket, the Circuit's (circuit.js or UDP bridge), and
+    optionally the in-process I Ching dice roller."""
+
+    def __init__(self, port: int = PORT, *, state_file: Path | None = None,
+                 roller: bool = False, roller_seed: int | None = None,
+                 roller_bars: int = 4, udp_port: int | None = None):
         self.port = port
+        self.udp_port = udp_port
+        self._roller_enabled = roller
+        self._roller_seed = roller_seed
+        self._roller_bars = roller_bars
         self._pages: dict = {}          # connection -> pads it holds down
         self._circuits: set = set()     # connections passing MIDI
+        self._udp_peers: set = set()    # (host, port) UDP MIDI bridge peers
+        self._udp_transport = None
         self._outbox: list[list[int]] = []
         self._outbox_lock = threading.Lock()
         self._last = ""
         self._loop: asyncio.AbstractEventLoop | None = None
-        self.composer = Composer(self._emit, self._soon)
+        self.composer = Composer(self._emit, self._soon, state_file=state_file)
 
     def _soon(self, call, *args) -> None:
-        self._loop.call_soon_threadsafe(call, *args)
+        if self._loop is not None and not self._loop.is_closed():
+            try:
+                self._loop.call_soon_threadsafe(call, *args)
+            except RuntimeError:
+                pass
 
     def _emit(self, message: list[int]) -> None:
         with self._outbox_lock:
@@ -477,8 +614,46 @@ class Server:
     def _flush(self) -> None:
         with self._outbox_lock:
             messages, self._outbox = self._outbox, []
-        if messages and self._circuits:
-            broadcast(self._circuits, json.dumps({"midi": messages}))
+        if not messages:
+            return
+        payload = json.dumps({"midi": messages})
+        if self._circuits:
+            broadcast(self._circuits, payload)
+        if self._udp_transport and self._udp_peers:
+            raw = payload.encode("utf-8")
+            for peer in list(self._udp_peers):
+                try:
+                    self._udp_transport.sendto(raw, peer)
+                except OSError:
+                    self._udp_peers.discard(peer)
+
+    def _on_udp_datagram(self, data: bytes, addr) -> None:
+        try:
+            parsed = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            if 1 <= len(data) <= 3:
+                self._udp_peers.add(addr)
+                self.composer.circuit_in(list(data))
+            return
+        if isinstance(parsed, dict):
+            if parsed.get("gone"):
+                self._udp_peers.discard(addr)
+                if not self._circuits and not self._udp_peers:
+                    self.composer.circuit_gone()
+                return
+            if parsed.get("hello"):
+                self._udp_peers.add(addr)
+                return
+            items = parsed.get("midi") if "midi" in parsed else ([parsed["cc"]] if "cc" in parsed else [])
+        elif isinstance(parsed, list):
+            items = [parsed] if parsed and type(parsed[0]) is int else parsed
+        else:
+            return
+        self._udp_peers.add(addr)
+        for msg in items:
+            if isinstance(msg, list) and msg and all(type(b) is int for b in msg):
+                self.composer.circuit_in(msg)
+        self._broadcast()
 
     def http(self, _connection, request):
         """Anything that isn't a WebSocket handshake gets the page or its script."""
@@ -516,9 +691,11 @@ class Server:
                     continue
                 if isinstance(message, list) and message and all(type(b) is int for b in message):
                     self.composer.circuit_in(message)
+                    if message[0] != TIMING_CLOCK:
+                        self._broadcast()
         finally:
             self._circuits.discard(ws)
-            if not self._circuits:
+            if not self._circuits and not self._udp_peers:
                 self.composer.circuit_gone()
 
     async def _page_client(self, ws) -> None:
@@ -564,35 +741,83 @@ class Server:
             self._last = text
             broadcast(self._pages, text)
 
+    async def _run_roller(self) -> None:
+        repo_root = str(HERE.parents[1])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from brain.roller import Roller, parse_args
+
+        argv = ["--host", "127.0.0.1", "--port", str(self.port),
+                "--bars", str(self._roller_bars),
+                "--wait-for-play", "--no-midi", "--weights", "dice", "--arrange", "off"]
+        if self._roller_seed is not None:
+            argv += ["--seed", str(self._roller_seed)]
+        await Roller(parse_args(argv)).run()
+
     async def run(self, host: str, ready: asyncio.Event | None = None,
                   stop: asyncio.Event | None = None) -> None:
         self._loop = asyncio.get_running_loop()
         stop = stop or asyncio.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
-            self._loop.add_signal_handler(sig, stop.set)
-        async with serve(self.client, host, self.port, process_request=self.http,
-                         compression=None) as server:
-            self.port = server.sockets[0].getsockname()[1]
-            print(f"m00Dr: http://localhost:{self.port}", flush=True)
-            if ready:
-                ready.set()
-            while not stop.is_set():
-                self._broadcast()
+            try:
+                self._loop.add_signal_handler(sig, stop.set)
+            except (NotImplementedError, RuntimeError):   # non-main thread or non-Unix loop
+                pass
+        udp_transport = None
+        if self.udp_port is not None:
+            udp_transport, _ = await self._loop.create_datagram_endpoint(
+                lambda: _UdpBridgeProtocol(self), local_addr=("127.0.0.1", self.udp_port))
+            self.udp_port = udp_transport.get_extra_info("sockname")[1]
+            print(f"m00Dr UDP MIDI bridge: 127.0.0.1:{self.udp_port}", flush=True)
+        roller_task: asyncio.Task | None = None
+        try:
+            async with serve(self.client, host, self.port, process_request=self.http,
+                             compression=None) as server:
+                self.port = server.sockets[0].getsockname()[1]
+                print(f"m00Dr: http://localhost:{self.port}", flush=True)
+                if self._roller_enabled:
+                    roller_task = asyncio.create_task(self._run_roller())
+                if ready:
+                    ready.set()
+                while not stop.is_set():
+                    self._broadcast()
+                    try:
+                        await asyncio.wait_for(stop.wait(), POLL_SECONDS)
+                    except TimeoutError:
+                        pass
+                self.composer.stop()
+                await asyncio.sleep(0.05)   # let the last note-offs out
+        finally:
+            if roller_task is not None:
+                roller_task.cancel()
                 try:
-                    await asyncio.wait_for(stop.wait(), POLL_SECONDS)
-                except TimeoutError:
+                    await roller_task
+                except (asyncio.CancelledError, Exception):
                     pass
             self.composer.stop()
-            await asyncio.sleep(0.05)   # let the last note-offs out
+            if udp_transport is not None:
+                udp_transport.close()
 
 
-def main() -> int:
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="m00Dr without the window, driving a Circuit Tracks")
     parser.add_argument("--host", default="127.0.0.1",
                         help="0.0.0.0 lets the whole network control it (default: this device only)")
     parser.add_argument("--port", type=int, default=PORT)
-    args = parser.parse_args()
-    asyncio.run(Server(args.port).run(args.host))
+    parser.add_argument("--roller", action="store_true",
+                        help="run the I Ching / dice roller in-process (no Qwen/llama-swap needed)")
+    parser.add_argument("--roller-bars", type=int, default=4,
+                        help="bars per cycle for --roller (default: 4)")
+    parser.add_argument("--seed", type=int, default=None, help="seed for --roller")
+    parser.add_argument("--udp-port", type=int, default=None,
+                        help="optional localhost UDP MIDI port for a screen-off Android bridge")
+    parser.add_argument("--no-save", action="store_true",
+                        help="don't load or save controls across runs")
+    args = parser.parse_args(argv)
+    state_file = None if args.no_save else DEFAULT_STATE_FILE
+    asyncio.run(Server(args.port, state_file=state_file, roller=args.roller,
+                       roller_seed=args.seed, roller_bars=args.roller_bars,
+                       udp_port=args.udp_port).run(args.host))
     return 0
 
 
