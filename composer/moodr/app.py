@@ -903,6 +903,7 @@ class MainWindow(QWidget):
         # A 3-digit field had been taking well over half the transport row;
         # the space goes to Play/Stop, which actually use it.
         self.bpm_edit.setFixedWidth(BPM_FIELD_WIDTH)
+        self.bpm_edit.editingFinished.connect(self.apply_bpm)
 
         self.loop_length_box = QComboBox()
         self.loop_length_box.addItems(LOOP_LENGTHS)
@@ -1385,6 +1386,15 @@ class MainWindow(QWidget):
         self.acid_lane.set_steps(steps)
 
     # -- actions -------------------------------------------------------------
+
+    def apply_bpm(self) -> None:
+        """Moves the running master clock to the BPM field's tempo (Play reads the field too)."""
+        try:
+            bpm = float(self.bpm_edit.text())
+        except ValueError:
+            return
+        if 20 <= bpm <= 300:
+            self._master_clock.bpm = bpm
 
     def _on_play(self) -> None:
         if self._midi_reset_in_progress:

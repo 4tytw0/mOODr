@@ -219,6 +219,7 @@ class WebRemote(QObject):
                 return
             if 20 <= bpm <= 300:
                 widget.setText(f"{bpm:g}")
+                self._window.apply_bpm()   # setText isn't an edit: no editingFinished
         elif isinstance(value, (int, float)):
             widget.setValue(int(value))  # QSpinBox / QSlider clamp to their own range
 
