@@ -4,8 +4,8 @@ version = "0.1.0"
 description = "m00Dr: a generative MIDI rig that plays itself (composer, SunVox voices, mixer, producer)"
 requires-python = ">=3.12"
 dependencies = [
-    "pyside6>=6.11.2",
-    "python-rtmidi>=1.5.8",
+    "pyside6>=6.11.2 ; sys_platform != 'android'",
+    "python-rtmidi>=1.5.8 ; sys_platform != 'android'",
     # brain/ (roller, producer)
     "alsa-midi>=1.0.4 ; sys_platform == 'linux'",
     "websockets>=17.2",

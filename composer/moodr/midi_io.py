@@ -8,7 +8,10 @@ import random
 import re
 from typing import Callable
 
-import rtmidi
+try:
+    import rtmidi
+except ImportError:   # Termux: no ALSA. The headless server sends MIDI through the browser.
+    rtmidi = None
 
 ALL_NOTES_OFF = 0x7B
 
@@ -110,7 +113,7 @@ class _MidiPort:
 class MidiOutput(_MidiPort):
     """Owns a single rtmidi output port."""
 
-    _rtmidi_cls = rtmidi.MidiOut
+    _rtmidi_cls = rtmidi.MidiOut if rtmidi else None
     _default_virtual_name = "m00Dr"
 
     def send(self, message: list[int]) -> None:
@@ -125,7 +128,7 @@ class MidiInput(_MidiPort):
     (see moodr.clock.MidiClockSlave) -- following an external clock (e.g.
     Ableton acting as clock master) instead of generating one."""
 
-    _rtmidi_cls = rtmidi.MidiIn
+    _rtmidi_cls = rtmidi.MidiIn if rtmidi else None
     _default_virtual_name = "m00Dr In"
 
     def __init__(self):
